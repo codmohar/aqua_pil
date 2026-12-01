@@ -404,6 +404,108 @@ def _shrink_bbox_sensible(bbox: Dict[str, float]) -> Dict[str, float]:
     }
 
 
+_epsg_transformer_cache: Dict[int, Any] = {}
+
+
+def _get_epsg_transformer(epsg_code: int):
+    """Returns a cached pyproj Transformer from EPSG:<code> to WGS84 (EPSG:4326)."""
+    if not _has_pyproj():
+        raise HTTPException(status_code=400, detail="EPSG projection is unavailable because pyproj is not installed.")
+    code = int(epsg_code)
+    if code < 1024 or code > 999999:
+        raise HTTPException(status_code=400, detail="Enter a valid numeric EPSG code (e.g. 32643 or 3857).")
+    if code not in _epsg_transformer_cache:
+        import pyproj
+        try:
+            _epsg_transformer_cache[code] = pyproj.Transformer.from_crs(
+                f"EPSG:{code}", "EPSG:4326", always_xy=True
+            )
+        except Exception:
+            raise HTTPException(status_code=400, detail=f"Unknown or unsupported EPSG code: {code}.")
+    return _epsg_transformer_cache[code]
+
+
+def _local_metric_distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Computes local metric distance in metres between two close WGS84 points."""
+    ref_lat = (lat1 + lat2) / 2.0
+    m_lon = _meters_per_deg_lon(ref_lat)
+    de = (lon2 - lon1) * m_lon
+    dn = (lat2 - lat1) * _M_PER_DEG_LAT
+    return math.hypot(de, dn)
+
+
+def compute_two_point_similarity(
+    x1: float, y1: float, lat1: float, lon1: float,
+    x2: float, y2: float, lat2: float, lon2: float
+) -> Dict[str, Any]:
+    """
+    Computes an aspect-preserving 2D similarity transform (uniform scale + rotation + translation)
+    in local metres mapping raw (x1, y1) -> (lat1, lon1) and (x2, y2) -> (lat2, lon2).
+    """
+    vals = [x1, y1, lat1, lon1, x2, y2, lat2, lon2]
+    if not all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in vals):
+        raise HTTPException(status_code=400, detail="Anchor coordinates must be valid finite numbers.")
+    if not (-85.0 <= lat1 <= 85.0 and -85.0 <= lat2 <= 85.0):
+        raise HTTPException(status_code=400, detail="Anchor latitudes must be within -85..85 degrees.")
+    if not (-180.0 <= lon1 <= 180.0 and -180.0 <= lon2 <= 180.0):
+        raise HTTPException(status_code=400, detail="Anchor longitudes must be within -180..180 degrees.")
+
+    dx = float(x2) - float(x1)
+    dy = float(y2) - float(y1)
+    dist_raw = math.hypot(dx, dy)
+    if dist_raw < 1e-6:
+        raise HTTPException(status_code=400, detail="Please select two distinct network nodes with different coordinates.")
+
+    ref_lat = (float(lat1) + float(lat2)) / 2.0
+    ref_lon = (float(lon1) + float(lon2)) / 2.0
+    m_per_lon = _meters_per_deg_lon(ref_lat)
+
+    e1 = (float(lon1) - ref_lon) * m_per_lon
+    n1 = (float(lat1) - ref_lat) * _M_PER_DEG_LAT
+    e2 = (float(lon2) - ref_lon) * m_per_lon
+    n2 = (float(lat2) - ref_lat) * _M_PER_DEG_LAT
+
+    de = e2 - e1
+    dn = n2 - n1
+    dist_m = math.hypot(de, dn)
+    if dist_m < 5.0:
+        raise HTTPException(status_code=400, detail="Clicked anchor points are too close (at least 5 metres apart required).")
+    if dist_m > 500000.0:
+        raise HTTPException(status_code=400, detail="Clicked anchor points are too far apart (maximum 500 km).")
+
+    scale = dist_m / dist_raw
+    theta_rad = math.atan2(dn, de) - math.atan2(dy, dx)
+
+    sim = {
+        "type": "two_point_anchor",
+        "x1": float(x1),
+        "y1": float(y1),
+        "x2": float(x2),
+        "y2": float(y2),
+        "lat1": float(lat1),
+        "lon1": float(lon1),
+        "lat2": float(lat2),
+        "lon2": float(lon2),
+        "ref_lat": ref_lat,
+        "ref_lon": ref_lon,
+        "m_per_lon": m_per_lon,
+        "e1": e1,
+        "n1": n1,
+        "scale": scale,
+        "theta_rad": theta_rad,
+        "rotation_deg": round(math.degrees(theta_rad), 3),
+    }
+
+    p1_lat, p1_lon = transform_xy_to_latlon(x1, y1, "two_point_anchor", sim, {})
+    p2_lat, p2_lon = transform_xy_to_latlon(x2, y2, "two_point_anchor", sim, {})
+    err1 = _local_metric_distance_m(p1_lat, p1_lon, float(lat1), float(lon1))
+    err2 = _local_metric_distance_m(p2_lat, p2_lon, float(lat2), float(lon2))
+    sim["anchor_errors_m"] = [round(err1, 6), round(err2, 6)]
+    if max(err1, err2) >= 1.0:
+        raise HTTPException(status_code=400, detail="Two-point anchor alignment exceeded 1 m tolerance; choose wider points.")
+    return sim
+
+
 def transform_xy_to_latlon(
     x: float,
     y: float,
@@ -412,11 +514,43 @@ def transform_xy_to_latlon(
     raw_bounds: Dict[str, Any]
 ) -> Tuple[float, float]:
     """
-    Uniformly maps a schematic (x, y) point into WGS84 (lat, lon) using local metric scaling.
-    Preserves aspect ratio using cos(latitude). Never distorts network geometry.
+    Uniformly maps a schematic (x, y) point into WGS84 (lat, lon) using local metric scaling,
+    2-point similarity transform, or optional pyproj EPSG CRS projection.
     """
     if mode == "wgs84_direct":
         return float(y), float(x)
+
+    if mode == "two_point_anchor":
+        x1 = float(transform["x1"])
+        y1 = float(transform["y1"])
+        ref_lat = float(transform["ref_lat"])
+        ref_lon = float(transform["ref_lon"])
+        m_per_lon = float(transform["m_per_lon"])
+        e1 = float(transform["e1"])
+        n1 = float(transform["n1"])
+        scale = float(transform["scale"])
+        theta = float(transform["theta_rad"])
+
+        dx = float(x) - x1
+        dy = float(y) - y1
+        cos_t = math.cos(theta)
+        sin_t = math.sin(theta)
+        east_m = scale * (dx * cos_t - dy * sin_t) + e1
+        north_m = scale * (dx * sin_t + dy * cos_t) + n1
+
+        lat = max(-85.0, min(85.0, ref_lat + north_m / _M_PER_DEG_LAT))
+        lon = max(-180.0, min(180.0, ref_lon + east_m / m_per_lon))
+        return lat, lon
+
+    if mode == "epsg":
+        tr = _get_epsg_transformer(int(transform.get("epsg_code", 4326)))
+        lon, lat = tr.transform(float(x), float(y))
+        if not (math.isfinite(lat) and math.isfinite(lon) and -85.0 <= lat <= 85.0 and -180.0 <= lon <= 180.0):
+            raise HTTPException(
+                status_code=400,
+                detail="Coordinates converted outside valid Earth bounds for that EPSG code."
+            )
+        return float(lat), float(lon)
 
     if mode == "fit_to_area":
         bb = transform.get("bbox") or {}
@@ -456,15 +590,27 @@ def transform_xy_to_latlon(
     return float(y), float(x)
 
 
-def _compute_placed_bbox(wn, mode: str, transform: Dict[str, Any], raw_bounds: Dict[str, Any]) -> Dict[str, float]:
+def _compute_placed_bbox(
+    wn,
+    mode: str,
+    transform: Dict[str, Any],
+    raw_bounds: Dict[str, Any],
+    topology: Optional[Dict[str, Any]] = None
+) -> Dict[str, float]:
     """Computes actual placed WGS84 bounding box across transformed network coordinates."""
     lats: List[float] = []
     lons: List[float] = []
-    for _, node in wn.nodes():
-        coords = getattr(node, "coordinates", None)
-        if not coords or len(coords) < 2:
-            continue
-        lat, lon = transform_xy_to_latlon(float(coords[0]), float(coords[1]), mode, transform, raw_bounds)
+    pts: List[Tuple[float, float]] = []
+    if topology and topology.get("nodes"):
+        pts = [(float(n["x"]), float(n["y"])) for n in topology["nodes"]]
+    else:
+        for _, node in wn.nodes():
+            coords = getattr(node, "coordinates", None)
+            if coords and len(coords) >= 2:
+                pts.append((float(coords[0]), float(coords[1])))
+
+    for px, py in pts:
+        lat, lon = transform_xy_to_latlon(px, py, mode, transform, raw_bounds)
         lats.append(lat)
         lons.append(lon)
     if not lats or not lons:
@@ -512,10 +658,14 @@ def get_map_placement(user: dict = Depends(_current_user)):
     raw_bounds = _extract_raw_bounds(ctx.wn, ctx.topology)
     wgs84 = detect_wgs84_coordinates(raw_bounds)
     saved = _load_saved_placement(ctx.network_id, version)
+    node_options = [
+        {"id": str(n["id"]), "type": str(n.get("type", "junction")), "x": float(n["x"]), "y": float(n["y"])}
+        for n in ((ctx.topology or {}).get("nodes") or [])
+    ]
 
     if saved:
         mode = saved["mode"]
-        is_approx = mode != "wgs84_direct"
+        is_approx = mode not in ("wgs84_direct", "epsg")
         return {
             "saved": True,
             "network_id": ctx.network_id,
@@ -527,8 +677,9 @@ def get_map_placement(user: dict = Depends(_current_user)):
             "transform": saved["transform"],
             "bbox": saved["bbox"],
             "raw_bounds": raw_bounds,
+            "node_options": node_options,
             "is_approximate": is_approx,
-            "disclaimer": APPROXIMATE_DISCLAIMER if is_approx else "Native WGS84 coordinates detected",
+            "disclaimer": APPROXIMATE_DISCLAIMER if is_approx else "Direct GIS coordinate projection",
             "created_by": saved.get("created_by"),
             "created_at": saved.get("created_at")
         }
@@ -552,6 +703,7 @@ def get_map_placement(user: dict = Depends(_current_user)):
             "transform": {"type": "wgs84_direct", "scale_multiplier": 1.0, "rotation_deg": 0.0},
             "bbox": bbox,
             "raw_bounds": raw_bounds,
+            "node_options": node_options,
             "is_approximate": False,
             "disclaimer": "Native WGS84 coordinates detected"
         }
@@ -567,6 +719,7 @@ def get_map_placement(user: dict = Depends(_current_user)):
         "transform": None,
         "bbox": None,
         "raw_bounds": raw_bounds,
+        "node_options": node_options,
         "is_approximate": True,
         "disclaimer": APPROXIMATE_DISCLAIMER
     }
@@ -596,7 +749,56 @@ def save_map_placement(payload: dict, user: dict = Depends(_require_placement_ed
                 detail="Active network coordinates do not appear to be valid WGS84 lat/long."
             )
         transform = {"type": "wgs84_direct", "scale_multiplier": 1.0, "rotation_deg": 0.0}
-        placed_bbox = _compute_placed_bbox(ctx.wn, mode, transform, raw_bounds)
+        placed_bbox = _compute_placed_bbox(ctx.wn, mode, transform, raw_bounds, ctx.topology)
+    elif mode == "two_point_anchor":
+        tr_in = payload.get("transform") or {}
+        anchors = payload.get("anchors") or tr_in.get("anchors")
+        if not isinstance(anchors, list) or len(anchors) != 2:
+            raise HTTPException(status_code=400, detail="Two-point anchor requires exactly 2 anchor objects.")
+        node_xy = {
+            str(n["id"]): (float(n["x"]), float(n["y"]))
+            for n in ((ctx.topology or {}).get("nodes") or [])
+        }
+        parsed_pts = []
+        for idx, a in enumerate(anchors):
+            if not isinstance(a, dict):
+                raise HTTPException(status_code=400, detail=f"Anchor {idx + 1} must be an object.")
+            nid = str(a.get("node_id") or "").strip()
+            if nid not in node_xy:
+                raise HTTPException(status_code=400, detail=f"Anchor node '{nid}' does not exist in active network.")
+            try:
+                alat = float(a.get("lat"))
+                alon = float(a.get("lon"))
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail=f"Anchor {idx + 1} map coordinates must be valid numbers.")
+            rx, ry = node_xy[nid]
+            parsed_pts.append((nid, rx, ry, alat, alon))
+
+        if parsed_pts[0][0] == parsed_pts[1][0]:
+            raise HTTPException(status_code=400, detail="Please choose two different network nodes for anchoring.")
+
+        sim = compute_two_point_similarity(
+            parsed_pts[0][1], parsed_pts[0][2], parsed_pts[0][3], parsed_pts[0][4],
+            parsed_pts[1][1], parsed_pts[1][2], parsed_pts[1][3], parsed_pts[1][4]
+        )
+        sim["anchors"] = [
+            {"node_id": parsed_pts[0][0], "lat": parsed_pts[0][3], "lon": parsed_pts[0][4]},
+            {"node_id": parsed_pts[1][0], "lat": parsed_pts[1][3], "lon": parsed_pts[1][4]},
+        ]
+        transform = sim
+        placed_bbox = _compute_placed_bbox(ctx.wn, mode, transform, raw_bounds, ctx.topology)
+    elif mode == "epsg":
+        if not _has_pyproj():
+            raise HTTPException(status_code=400, detail="EPSG projection requires pyproj, which is not installed.")
+        tr_in = payload.get("transform") or {}
+        raw_code = str(payload.get("epsg_code") or tr_in.get("epsg_code") or "").strip().upper().replace("EPSG:", "")
+        try:
+            epsg_code = int(raw_code)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Enter a numeric EPSG code (for example 32643).")
+        _get_epsg_transformer(epsg_code)
+        transform = {"type": "epsg", "epsg_code": epsg_code}
+        placed_bbox = _compute_placed_bbox(ctx.wn, mode, transform, raw_bounds, ctx.topology)
     else:
         tr_in = payload.get("transform") or {}
         raw_bb = payload.get("bbox") or tr_in.get("bbox")
@@ -665,7 +867,7 @@ def save_map_placement(payload: dict, user: dict = Depends(_require_placement_ed
         conn.commit()
         conn.close()
 
-    is_approx = mode != "wgs84_direct"
+    is_approx = mode not in ("wgs84_direct", "epsg")
     return {
         "saved": True,
         "network_id": ctx.network_id,
@@ -675,7 +877,10 @@ def save_map_placement(payload: dict, user: dict = Depends(_require_placement_ed
         "transform": transform,
         "bbox": placed_bbox,
         "is_approximate": is_approx,
-        "disclaimer": APPROXIMATE_DISCLAIMER if is_approx else "Native WGS84 coordinates detected",
+        "disclaimer": APPROXIMATE_DISCLAIMER if is_approx else (
+            f"Projected from EPSG:{transform.get('epsg_code')} — verify against a GIS survey before field use"
+            if mode == "epsg" else "Native WGS84 coordinates detected"
+        ),
         "created_by": created_by,
         "created_at": now_iso
     }

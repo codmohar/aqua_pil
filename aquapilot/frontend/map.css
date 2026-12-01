@@ -438,3 +438,43 @@
   font-size: 0.82rem;
   margin-bottom: 10px;
 }
+
+/* Phase 7: Two-Point Anchor & Optional EPSG Panel */
+#tab-map .aquapilot-advanced-place {
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid #93c5fd;
+  background: #f0f9ff;
+  margin-bottom: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.78rem;
+}
+
+#tab-map .aquapilot-epsg-inline {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+}
+
+#tab-map .aquapilot-epsg-inline.hidden {
+  display: none;
+}
+
+#tab-map .aquapilot-anchor-marker {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: #0f172a;
+  color: #ffffff;
+  border: 2px solid #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 11px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4);
+}

@@ -72,6 +72,13 @@
     engineerJobs: [],
     hasAutoFocusedEngineerJob: false,
     myLocationEnabled: false,
+    // Phase 7 2-point anchor & EPSG state
+    hasUnsavedDraftFit: false,
+    nodeOptions: [],
+    twoPointPickingStep: null,
+    anchorPt1: null,
+    anchorPt2: null,
+    anchorGroup: null,
     toggles: {
       pipes: true,
       junctions: true,
@@ -1193,7 +1200,7 @@
   async function fetchAndRenderLayers(flyTo = false) {
     if (!mapState.map) return;
     let url = '/api/map/layers';
-    if (mapState.mode !== 'wgs84_direct' && mapState.draftBbox) {
+    if (mapState.hasUnsavedDraftFit && mapState.mode === 'fit_to_area' && mapState.draftBbox) {
       const bb = mapState.draftBbox;
       const params = new URLSearchParams({
         south: String(bb.south),
@@ -1217,6 +1224,10 @@
   }
 
   function scheduleLayersRefresh(delayMs = 220) {
+    if (mapState.mode !== 'wgs84_direct') {
+      mapState.hasUnsavedDraftFit = true;
+      mapState.mode = 'fit_to_area';
+    }
     if (mapState.fetchDebounceTimer) clearTimeout(mapState.fetchDebounceTimer);
     mapState.fetchDebounceTimer = setTimeout(() => {
       fetchAndRenderLayers(false);
@@ -1285,18 +1296,159 @@
     }
   }
 
+  function populateAnchorNodeSelects(nodes) {
+    const sel1 = document.getElementById('mapAnchorNode1');
+    const sel2 = document.getElementById('mapAnchorNode2');
+    if (!sel1 || !sel2) return;
+    const list = Array.isArray(nodes) ? nodes : [];
+    const optsHtml = list.map((n) =>
+      `<option value="${escapeHtml(n.id)}">${escapeHtml(n.id)} (${escapeHtml(n.type)})</option>`
+    ).join('');
+    sel1.innerHTML = optsHtml;
+    sel2.innerHTML = optsHtml;
+    if (list.length >= 2) {
+      sel1.selectedIndex = 0;
+      sel2.selectedIndex = list.length - 1;
+    }
+  }
+
+  function renderAnchorPins() {
+    if (!mapState.map || typeof window.L === 'undefined') return;
+    if (!mapState.anchorGroup) {
+      mapState.anchorGroup = window.L.layerGroup().addTo(mapState.map);
+    }
+    mapState.anchorGroup.clearLayers();
+    [
+      [1, mapState.anchorPt1],
+      [2, mapState.anchorPt2]
+    ].forEach(([idx, pt]) => {
+      if (!pt) return;
+      const icon = window.L.divIcon({
+        className: 'aquapilot-anchor-marker',
+        html: `P${idx}`,
+        iconSize: [24, 24],
+        iconAnchor: [12, 12]
+      });
+      window.L.marker([pt.lat, pt.lon], { icon })
+        .bindTooltip(`Anchor ${idx}: ${pt.node_id || ''}`)
+        .addTo(mapState.anchorGroup);
+    });
+  }
+
+  async function applyTwoPointAnchor() {
+    const sel1 = document.getElementById('mapAnchorNode1');
+    const sel2 = document.getElementById('mapAnchorNode2');
+    const n1 = sel1 ? sel1.value : '';
+    const n2 = sel2 ? sel2.value : '';
+    if (!n1 || !n2 || n1 === n2) {
+      setStatus('Select two different nodes for Two-Point Anchor.', 'warning');
+      return;
+    }
+    if (!mapState.anchorPt1 || !mapState.anchorPt2) {
+      setStatus('Pick both real-world points on the map before applying Two-Point Anchor.', 'warning');
+      return;
+    }
+
+    const btn = document.getElementById('mapAnchorApplyBtn');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '⏳ Aligning...';
+    }
+    try {
+      const res = await fetch('/api/map/placement', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'two_point_anchor',
+          area_name: mapState.areaName,
+          anchors: [
+            { node_id: n1, lat: mapState.anchorPt1.lat, lon: mapState.anchorPt1.lon },
+            { node_id: n2, lat: mapState.anchorPt2.lat, lon: mapState.anchorPt2.lon }
+          ]
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Two-point anchor alignment failed.');
+
+      mapState.hasUnsavedDraftFit = false;
+      mapState.mode = 'two_point_anchor';
+      mapState.placement = data;
+      mapState.draftBbox = { ...data.bbox };
+      updatePlacementUIState();
+      renderPlacementLayers(false);
+      await fetchAndRenderLayers(true);
+
+      const errs = data.transform?.anchor_errors_m || [];
+      const errTxt = errs.length === 2 ? ` (anchor residuals: ${errs[0]} m, ${errs[1]} m)` : '';
+      setStatus(`Saved Two-Point Anchor placement${errTxt}.`, 'success');
+    } catch (err) {
+      setStatus(err.message || 'Two-Point Anchor failed.', 'error');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '✅ Apply & Save 2-Point';
+      }
+    }
+  }
+
+  async function applyEpsgPlacement() {
+    const input = document.getElementById('mapEpsgInput');
+    const code = (input ? input.value : '').trim();
+    if (!code) {
+      setStatus('Enter an EPSG code (for example 32643).', 'warning');
+      return;
+    }
+    const btn = document.getElementById('mapEpsgApplyBtn');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '⏳ Projecting...';
+    }
+    try {
+      const res = await fetch('/api/map/placement', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'epsg',
+          epsg_code: code,
+          area_name: mapState.areaName
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'EPSG projection failed.');
+
+      mapState.hasUnsavedDraftFit = false;
+      mapState.mode = 'epsg';
+      mapState.placement = data;
+      mapState.draftBbox = { ...data.bbox };
+      updatePlacementUIState();
+      renderPlacementLayers(false);
+      await fetchAndRenderLayers(true);
+      setStatus(`Projected & saved network using EPSG:${data.transform?.epsg_code || code}.`, 'success');
+    } catch (err) {
+      setStatus(err.message || 'EPSG projection failed.', 'error');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '🌐 Apply EPSG';
+      }
+    }
+  }
+
   async function loadPlacementState(flyIfSaved = true) {
     try {
       const res = await fetch('/api/map/placement');
       if (!res.ok) return;
       const data = await res.json();
       mapState.placement = data;
+      mapState.hasUnsavedDraftFit = false;
       mapState.networkId = data.network_id;
       mapState.networkName = data.network_name || data.network_id;
       mapState.networkVersion = data.network_version || 1;
       mapState.areaName = data.area_name || '';
       mapState.mode = data.mode || 'fit_to_area';
       mapState.rawBounds = data.raw_bounds || null;
+      mapState.nodeOptions = data.node_options || [];
+      populateAnchorNodeSelects(mapState.nodeOptions);
 
       if (data.mode === 'wgs84_direct' && data.bbox) {
         mapState.draftBbox = { ...data.bbox };
@@ -1359,6 +1511,7 @@
       if (!res.ok) {
         throw new Error(data.detail || `Failed to save placement (${res.status})`);
       }
+      mapState.hasUnsavedDraftFit = false;
       mapState.placement = data;
       mapState.initialDraftBbox = { ...data.bbox };
       updatePlacementUIState();
@@ -1395,6 +1548,24 @@
       });
 
       mapState.map.on('click', (e) => {
+        if (mapState.twoPointPickingStep === 1 || mapState.twoPointPickingStep === 2) {
+          const step = mapState.twoPointPickingStep;
+          const nodeSel = document.getElementById(step === 1 ? 'mapAnchorNode1' : 'mapAnchorNode2');
+          const pt = { lat: Number(e.latlng.lat.toFixed(6)), lon: Number(e.latlng.lng.toFixed(6)), node_id: nodeSel?.value || '' };
+          if (step === 1) {
+            mapState.anchorPt1 = pt;
+            const l1 = document.getElementById('mapAnchorPt1Lbl');
+            if (l1) l1.textContent = `${pt.lat.toFixed(4)}, ${pt.lon.toFixed(4)}`;
+          } else {
+            mapState.anchorPt2 = pt;
+            const l2 = document.getElementById('mapAnchorPt2Lbl');
+            if (l2) l2.textContent = `${pt.lat.toFixed(4)}, ${pt.lon.toFixed(4)}`;
+          }
+          mapState.twoPointPickingStep = null;
+          renderAnchorPins();
+          setStatus(`Anchor point ${step} picked (${pt.lat}, ${pt.lon}).`, 'success');
+          return;
+        }
         if (!mapState.drawMode) return;
         if (!mapState.drawFirstCorner) {
           mapState.drawFirstCorner = e.latlng;
@@ -1729,6 +1900,34 @@
     const aiConvertBtn = document.getElementById('mapAiConvertBtn');
     const aiSentenceInput = document.getElementById('mapAiSentenceInput');
     const aiExplainBtn = document.getElementById('mapAiExplainBtn');
+    const twoPtToggleBtn = document.getElementById('mapTwoPointToggleBtn');
+    const twoPtPanel = document.getElementById('mapTwoPointPanel');
+    const pick1Btn = document.getElementById('mapAnchorPick1Btn');
+    const pick2Btn = document.getElementById('mapAnchorPick2Btn');
+    const anchorApplyBtn = document.getElementById('mapAnchorApplyBtn');
+    const epsgApplyBtn = document.getElementById('mapEpsgApplyBtn');
+
+    if (twoPtToggleBtn && twoPtPanel) {
+      twoPtToggleBtn.addEventListener('click', () => {
+        twoPtPanel.classList.toggle('hidden');
+      });
+    }
+    if (pick1Btn) {
+      pick1Btn.addEventListener('click', () => {
+        mapState.drawMode = false;
+        mapState.twoPointPickingStep = 1;
+        setStatus('Click real-world location on map for Anchor Node 1.', 'info');
+      });
+    }
+    if (pick2Btn) {
+      pick2Btn.addEventListener('click', () => {
+        mapState.drawMode = false;
+        mapState.twoPointPickingStep = 2;
+        setStatus('Click real-world location on map for Anchor Node 2.', 'info');
+      });
+    }
+    if (anchorApplyBtn) anchorApplyBtn.addEventListener('click', applyTwoPointAnchor);
+    if (epsgApplyBtn) epsgApplyBtn.addEventListener('click', applyEpsgPlacement);
 
     if (aiToggleBtn && aiBox) {
       aiToggleBtn.addEventListener('click', () => {
@@ -1848,9 +2047,30 @@
               </label>
 
               <button type="button" id="mapPlacementResetBtn" class="btn btn-outline btn-sm">↺ Reset</button>
+              <button type="button" id="mapTwoPointToggleBtn" class="btn btn-outline btn-sm">📌 Two-Point Anchor</button>
+              <span id="mapEpsgControlGroup" class="aquapilot-epsg-inline ${config?.epsg_available ? '' : 'hidden'}">
+                <input type="text" id="mapEpsgInput" class="input-text input-sm" placeholder="EPSG e.g. 32643" style="width:105px;">
+                <button type="button" id="mapEpsgApplyBtn" class="btn btn-outline btn-sm">🌐 Apply EPSG</button>
+              </span>
               <button type="button" id="mapSavePlacementBtn" class="btn btn-primary btn-sm">💾 Save Placement</button>
             </div>
             <span id="mapPlacementReadOnlyNote" class="text-xs text-muted hidden"></span>
+          </div>
+
+          <!-- Phase 7: Two-Point Similarity Anchor Wizard -->
+          <div id="mapTwoPointPanel" class="aquapilot-advanced-place hidden">
+            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+              <strong>📌 Two-Point Anchor:</strong>
+              <span>Node 1:</span>
+              <select id="mapAnchorNode1" class="form-select input-sm" style="max-width:140px;"></select>
+              <button type="button" id="mapAnchorPick1Btn" class="btn btn-outline btn-xs">Pick on Map (1)</button>
+              <span id="mapAnchorPt1Lbl" class="text-muted">Not set</span>
+              <span>• Node 2:</span>
+              <select id="mapAnchorNode2" class="form-select input-sm" style="max-width:140px;"></select>
+              <button type="button" id="mapAnchorPick2Btn" class="btn btn-outline btn-xs">Pick on Map (2)</button>
+              <span id="mapAnchorPt2Lbl" class="text-muted">Not set</span>
+            </div>
+            <button type="button" id="mapAnchorApplyBtn" class="btn btn-primary btn-xs">✅ Apply & Save 2-Point</button>
           </div>
 
           <!-- Phase 4: Layers Toggle & Feature Search Bar -->
