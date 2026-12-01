@@ -1,4 +1,4 @@
-/* AquaPilot Optional Map View Styles (Phase 1 Skeleton)
+/* AquaPilot Optional Map View Styles (Phase 2)
    Strictly scoped to #tab-map. Never modifies global z-index or pointer-events. */
 
 #tab-map .aquapilot-map-panel {
@@ -19,6 +19,87 @@
   margin-bottom: 12px;
 }
 
+#tab-map .aquapilot-map-badges {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+#tab-map .aquapilot-map-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--bg-subtle, #f8fafc);
+  border: 1px solid var(--border-color, #e2e8f0);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+
+#tab-map .aquapilot-map-search-group {
+  display: flex;
+  gap: 8px;
+  flex: 1 1 320px;
+  align-items: center;
+}
+
+#tab-map .aquapilot-map-search-group .input-text {
+  flex: 1;
+  min-width: 180px;
+}
+
+#tab-map .aquapilot-map-controls-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+#tab-map .aquapilot-map-results {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+#tab-map .aquapilot-map-status {
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: 0.82rem;
+  margin-bottom: 10px;
+  border: 1px solid #cbd5e1;
+  background: #f1f5f9;
+  color: #1e293b;
+}
+
+#tab-map .aquapilot-map-status-info {
+  border-color: #38bdf8;
+  background: #e0f2fe;
+  color: #075985;
+}
+
+#tab-map .aquapilot-map-status-success {
+  border-color: #34d399;
+  background: #ecfdf5;
+  color: #065f46;
+}
+
+#tab-map .aquapilot-map-status-warning {
+  border-color: #fbbf24;
+  background: #fef3c7;
+  color: #92400e;
+}
+
+#tab-map .aquapilot-map-status-error {
+  border-color: #f87171;
+  background: #fee2e2;
+  color: #991b1b;
+}
+
 #tab-map .aquapilot-map-canvas-box {
   position: relative;
   width: 100%;
@@ -29,6 +110,40 @@
   background: #f8fafc;
   overflow: hidden;
   z-index: 1;
+}
+
+#tab-map .aquapilot-map-canvas-box.aquapilot-map-blank-bg {
+  background: #ffffff;
+}
+
+/* Keep Leaflet internal pane z-index strictly contained inside .aquapilot-map-canvas-box */
+#tab-map .leaflet-pane,
+#tab-map .leaflet-top,
+#tab-map .leaflet-bottom {
+  z-index: 20 !important;
+}
+
+#tab-map .leaflet-control {
+  z-index: 25 !important;
+}
+
+#tab-map .aquapilot-map-offline-fallback {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  text-align: center;
+  padding: 24px;
+  color: #475569;
+}
+
+#tab-map .aquapilot-map-footer {
+  margin-top: 8px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
 }
 
 #tab-map .aquapilot-map-error {
