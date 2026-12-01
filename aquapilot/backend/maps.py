@@ -707,6 +707,86 @@ def _get_live_telemetry_snapshot(ctx) -> Tuple[Dict[str, float], Dict[str, float
     return pressures, flows
 
 
+def _get_live_alerts_and_engineer_focus(network_id: str, user: dict) -> Dict[str, Any]:
+    """Reads live bursts, open incidents, and (for Engineers) assigned workorder pipe focus read-only."""
+    burst_pipes: List[str] = []
+    suspected_pipes: List[str] = []
+    active_incidents: List[Dict[str, Any]] = []
+
+    try:
+        from . import brain
+        for b in (getattr(brain.sim_clock, "active_bursts", None) or []):
+            pid = str(b.get("pipe_id") or "").strip()
+            if pid and pid not in burst_pipes:
+                burst_pipes.append(pid)
+    except Exception:
+        pass
+
+    try:
+        for inc in store.get_incidents(network_id):
+            st = str(inc.get("status") or "").upper()
+            if st == "CLOSED":
+                continue
+            spid = str(inc.get("suspected_pipe_id") or "").strip()
+            apid = str(inc.get("actual_pipe_id") or "").strip()
+            for pid in (spid, apid):
+                if pid and pid not in suspected_pipes:
+                    suspected_pipes.append(pid)
+            active_incidents.append({
+                "id": inc.get("id"),
+                "status": inc.get("status"),
+                "priority": inc.get("priority"),
+                "priority_score": inc.get("priority_score"),
+                "leak_size": inc.get("leak_size"),
+                "suspected_pipe_id": spid,
+                "actual_pipe_id": apid or None
+            })
+    except Exception:
+        pass
+
+    role = str((user or {}).get("role") or "Viewer")
+    username = str((user or {}).get("username") or "")
+    engineer_jobs: List[Dict[str, Any]] = []
+    engineer_job_pipes: List[str] = []
+    focus_pipe_id: Optional[str] = None
+
+    if role == "Engineer" and username:
+        try:
+            from . import main as _main
+            wos = store.get_workorders(assigned_engineer_id=username, network_id=network_id)
+            incidents_by_id = {inc["id"]: inc for inc in store.get_incidents(network_id)}
+            enriched = _main.enrich_and_sort_workorders(wos, incidents_by_id)
+            for w in enriched:
+                if w.get("normalized_status") in ("DONE", "COMPLETED", "VERIFIED", "CANCELLED", "DECLINED"):
+                    continue
+                pid = str(w.get("suspected_pipe_id") or "").strip()
+                if pid:
+                    if pid not in engineer_job_pipes:
+                        engineer_job_pipes.append(pid)
+                    if focus_pipe_id is None:
+                        focus_pipe_id = pid
+                engineer_jobs.append({
+                    "id": w.get("id"),
+                    "incident_id": w.get("incident_id"),
+                    "pipe_id": pid,
+                    "status": w.get("normalized_status") or w.get("status"),
+                    "step_label": w.get("step_label"),
+                    "priority": w.get("priority"),
+                })
+        except Exception:
+            pass
+
+    return {
+        "burst_pipe_ids": burst_pipes,
+        "suspected_pipe_ids": suspected_pipes,
+        "active_incidents": active_incidents,
+        "is_engineer": role == "Engineer",
+        "engineer_focus_pipe_id": focus_pipe_id,
+        "engineer_job_pipes": engineer_job_pipes,
+        "engineer_jobs": engineer_jobs,
+    }
+
+
 def _feature_collection(features: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {"type": "FeatureCollection", "features": features}
 
@@ -852,6 +932,11 @@ def get_map_layers(
         else:
             junction_features.append(feat)
 
+    live_ctx = _get_live_alerts_and_engineer_focus(ctx.network_id, user)
+    burst_pipe_ids = set(live_ctx["burst_pipe_ids"])
+    suspected_pipe_ids = set(live_ctx["suspected_pipe_ids"])
+    engineer_job_pipes = set(live_ctx["engineer_job_pipes"])
+
     # Pipes (with [VERTICES] bends!), Pumps, Native Valves
     pipe_features: List[Dict[str, Any]] = []
     pump_features: List[Dict[str, Any]] = []
@@ -888,6 +973,9 @@ def get_map_layers(
         zcolor = zone_colors.get(zname, "#0284c7")
 
         ltype = lk.get("type", "pipe")
+        is_burst = lid in burst_pipe_ids
+        is_suspected = lid in suspected_pipe_ids
+        is_eng_job = lid in engineer_job_pipes
         props = {
             "id": lid,
             "feature_type": ltype,
@@ -900,6 +988,9 @@ def get_map_layers(
             "zone_color": zcolor,
             "flow_lps": flows.get(lid),
             "has_flow_sensor": bool(lk.get("flow_sensor")),
+            "is_burst": is_burst,
+            "is_suspected": is_suspected,
+            "is_engineer_job": is_eng_job,
         }
 
         geojson_coords = [[round(lon, 7), round(lat, 7)] for lat, lon in coords_latlon]
@@ -1024,6 +1115,17 @@ def get_map_layers(
         "node_count": len(topo_nodes),
         "use_canvas_recommended": len(pipe_features) > 2000,
         "zones": zone_summaries,
+        "alerts": {
+            "burst_pipe_ids": live_ctx["burst_pipe_ids"],
+            "suspected_pipe_ids": live_ctx["suspected_pipe_ids"],
+            "active_incidents": live_ctx["active_incidents"],
+        },
+        "engineer_view": {
+            "is_engineer": live_ctx["is_engineer"],
+            "focus_pipe_id": live_ctx["engineer_focus_pipe_id"],
+            "job_pipe_ids": live_ctx["engineer_job_pipes"],
+            "jobs": live_ctx["engineer_jobs"],
+        },
         "layers": {
             "pipes": _feature_collection(pipe_features),
             "junctions": _feature_collection(junction_features),

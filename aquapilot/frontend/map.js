@@ -55,11 +55,23 @@
     facilitiesGroup: null,
     labelsGroup: null,
     highlightGroup: null,
+    liveAlertGroup: null,
+    myLocationGroup: null,
     featureIndex: new Map(),
+    pipeLayerEntries: [],
     networkBounds: null,
     drawGeneration: 0,
     fetchDebounceTimer: null,
     zoomDebounceTimer: null,
+    livePollTimer: null,
+    // Phase 5 live alert & engineer state
+    burstPipeSet: new Set(),
+    suspectedPipeSet: new Set(),
+    engineerJobPipeSet: new Set(),
+    engineerFocusPipeId: null,
+    engineerJobs: [],
+    hasAutoFocusedEngineerJob: false,
+    myLocationEnabled: false,
     toggles: {
       pipes: true,
       junctions: true,
@@ -450,11 +462,14 @@
     if (!mapState.facilitiesGroup) mapState.facilitiesGroup = window.L.layerGroup().addTo(mapState.map);
     if (!mapState.labelsGroup) mapState.labelsGroup = window.L.layerGroup();
     if (!mapState.highlightGroup) mapState.highlightGroup = window.L.layerGroup().addTo(mapState.map);
+    if (!mapState.liveAlertGroup) mapState.liveAlertGroup = window.L.layerGroup().addTo(mapState.map);
+    if (!mapState.myLocationGroup) mapState.myLocationGroup = window.L.layerGroup().addTo(mapState.map);
   }
 
   function clearPipelineLayers() {
     mapState.drawGeneration += 1;
     mapState.featureIndex.clear();
+    mapState.pipeLayerEntries = [];
     [
       mapState.pipesGroup,
       mapState.junctionsGroup,
@@ -463,7 +478,8 @@
       mapState.sensorsGroup,
       mapState.facilitiesGroup,
       mapState.labelsGroup,
-      mapState.highlightGroup
+      mapState.highlightGroup,
+      mapState.liveAlertGroup
     ].forEach((grp) => {
       if (grp) grp.clearLayers();
     });
@@ -536,6 +552,13 @@
   }
 
   function getPipeColor(props) {
+    const pid = String(props.id || '');
+    if (props.is_burst || props.is_suspected || mapState.burstPipeSet.has(pid) || mapState.suspectedPipeSet.has(pid)) {
+      return '#dc2626';
+    }
+    if (props.is_engineer_job || mapState.engineerJobPipeSet.has(pid)) {
+      return '#f59e0b';
+    }
     if (mapState.toggles.zones && props.zone_color) {
       return props.zone_color;
     }
@@ -621,8 +644,18 @@
     if (!data || !data.placed || !data.layers) {
       if (renderBadge) renderBadge.textContent = 'No overlay placed';
       renderZoneLegend([]);
+      updateEngineerAndAlertBanners([]);
       return;
     }
+
+    // Sync initial Phase 5 alert & engineer context from /api/map/layers
+    const alertsObj = data.alerts || {};
+    mapState.burstPipeSet = new Set(alertsObj.burst_pipe_ids || []);
+    mapState.suspectedPipeSet = new Set(alertsObj.suspected_pipe_ids || []);
+    const engObj = data.engineer_view || {};
+    mapState.engineerJobPipeSet = new Set(engObj.job_pipe_ids || []);
+    mapState.engineerFocusPipeId = engObj.focus_pipe_id || null;
+    mapState.engineerJobs = engObj.jobs || [];
 
     const useCanvas = Boolean(data.use_canvas_recommended || (data.pipe_count || 0) > 2000);
     if (useCanvas && !mapState.canvasRenderer) {
@@ -652,7 +685,14 @@
         boundsPts.push(...coords);
 
         const props = feat.properties || {};
-        const weight = getPipeWeight(props.diameter_mm);
+        const pid = String(props.id || '');
+        const isAlertPipe = Boolean(
+          props.is_burst || props.is_suspected ||
+          mapState.burstPipeSet.has(pid) || mapState.suspectedPipeSet.has(pid)
+        );
+        const isJobPipe = Boolean(props.is_engineer_job || mapState.engineerJobPipeSet.has(pid));
+        const baseWeight = getPipeWeight(props.diameter_mm);
+        const weight = isAlertPipe ? Math.max(baseWeight + 2.2, 5.5) : (isJobPipe ? baseWeight + 1.4 : baseWeight);
         const color = getPipeColor(props);
 
         // White halo for contrast over street basemaps
@@ -669,14 +709,16 @@
           ...vectorOpts,
           color,
           weight,
-          opacity: mapState.pipeOpacity
+          opacity: mapState.pipeOpacity,
+          className: isAlertPipe ? 'aquapilot-burst-pipe' : ''
         });
         line.bindPopup(() => buildFeaturePopupHtml(props));
         line.on('click', () => showSelectionDetails(props));
         line.addTo(mapState.pipesGroup);
 
         const mid = coords[Math.floor(coords.length / 2)];
-        mapState.featureIndex.set(String(props.id).toLowerCase(), {
+        mapState.pipeLayerEntries.push({ id: pid, line, props, mid, baseWeight });
+        mapState.featureIndex.set(pid.toLowerCase(), {
           layer: line,
           latlng: mid,
           props
@@ -807,6 +849,261 @@
     }
 
     syncLayerGroupVisibility();
+    applyLiveAlertVisuals(alertsObj.active_incidents || [], true);
+  }
+
+  // --- Phase 5: Live Burst Pulsing, Polling & Engineer Focused View ---
+
+  function updateEngineerAndAlertBanners(activeIncidents = []) {
+    const burstBar = document.getElementById('mapLiveBurstBanner');
+    if (burstBar) {
+      const alertIds = Array.from(new Set([...mapState.burstPipeSet, ...mapState.suspectedPipeSet]));
+      if (alertIds.length > 0) {
+        const firstId = alertIds[0];
+        const incSummary = activeIncidents.length > 0
+          ? ` • ${escapeHtml(activeIncidents[0].status || 'ACTIVE')} (Priority: ${escapeHtml(activeIncidents[0].priority || 'HIGH')})`
+          : '';
+        burstBar.innerHTML = `
+          <span>🚨 <strong>LIVE BURST / ALERT:</strong> Pipe <code>${escapeHtml(alertIds.join(', '))}</code>${incSummary}</span>
+          <button type="button" id="mapLocateBurstBtn" class="btn btn-danger btn-xs">🎯 Locate Burst</button>
+        `;
+        burstBar.classList.remove('hidden');
+        const locBtn = document.getElementById('mapLocateBurstBtn');
+        if (locBtn) {
+          locBtn.addEventListener('click', () => focusPipeById(firstId));
+        }
+      } else {
+        burstBar.classList.add('hidden');
+        burstBar.innerHTML = '';
+      }
+    }
+
+    const engBar = document.getElementById('mapEngineerBar');
+    if (engBar) {
+      if (mapState.config?.user_role === 'Engineer') {
+        const focusId = mapState.engineerFocusPipeId;
+        const jobInfo = mapState.engineerJobs?.[0];
+        const label = focusId
+          ? `🔧 <strong>Field Job Assigned:</strong> Pipe <code>${escapeHtml(focusId)}</code>` +
+            (jobInfo ? ` • ${escapeHtml(jobInfo.id)} (${escapeHtml(jobInfo.status)})` : '')
+          : '🔧 <strong>Engineer Read-Only Map:</strong> No active pipe workorder assigned yet.';
+        const locBtnTxt = mapState.myLocationEnabled ? '🚫 Hide My Location' : '📍 Show My Location';
+        engBar.innerHTML = `
+          <span>${label}</span>
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+            ${focusId ? `<button type="button" id="mapFocusJobBtn" class="btn btn-primary btn-xs">🎯 Focus My Job Pipe</button>` : ''}
+            <button type="button" id="mapMyLocationBtn" class="btn btn-outline btn-xs">${locBtnTxt}</button>
+          </div>
+        `;
+        engBar.classList.remove('hidden');
+        const focusBtn = document.getElementById('mapFocusJobBtn');
+        if (focusBtn && focusId) {
+          focusBtn.addEventListener('click', () => focusPipeById(focusId));
+        }
+        const locBtn = document.getElementById('mapMyLocationBtn');
+        if (locBtn) {
+          locBtn.addEventListener('click', toggleOptInMyLocation);
+        }
+      } else {
+        engBar.classList.add('hidden');
+        engBar.innerHTML = '';
+      }
+    }
+  }
+
+  function focusPipeById(pipeId) {
+    if (!pipeId || !mapState.map) return;
+    const hit = mapState.featureIndex.get(String(pipeId).toLowerCase());
+    if (!hit) return;
+    const targetZoom = Math.max(mapState.map.getZoom(), LABEL_MIN_ZOOM);
+    if (hit.layer && typeof hit.layer.getBounds === 'function') {
+      mapState.map.fitBounds(hit.layer.getBounds(), { padding: [55, 55], maxZoom: 17 });
+    } else {
+      mapState.map.setView(hit.latlng, targetZoom, { animate: true });
+    }
+    setTimeout(() => {
+      if (hit.layer && typeof hit.layer.openPopup === 'function') {
+        hit.layer.openPopup(hit.latlng);
+      }
+    }, 150);
+    showSelectionDetails(hit.props);
+  }
+
+  function applyLiveAlertVisuals(activeIncidents = [], allowEngineerAutofocus = false) {
+    if (!mapState.map || typeof window.L === 'undefined') return;
+    ensureLayerGroups();
+    if (mapState.liveAlertGroup) mapState.liveAlertGroup.clearLayers();
+
+    mapState.pipeLayerEntries.forEach((entry) => {
+      const pid = entry.id;
+      const isAlert = mapState.burstPipeSet.has(pid) || mapState.suspectedPipeSet.has(pid);
+      const isJob = mapState.engineerJobPipeSet.has(pid);
+      entry.props.is_burst = mapState.burstPipeSet.has(pid);
+      entry.props.is_suspected = mapState.suspectedPipeSet.has(pid);
+      entry.props.is_engineer_job = isJob;
+
+      const weight = isAlert ? Math.max(entry.baseWeight + 2.2, 5.5) : (isJob ? entry.baseWeight + 1.4 : entry.baseWeight);
+      const color = getPipeColor(entry.props);
+      entry.line.setStyle({ color, weight, opacity: mapState.pipeOpacity });
+
+      const el = typeof entry.line.getElement === 'function' ? entry.line.getElement() : null;
+      if (el && el.classList) {
+        el.classList.toggle('aquapilot-burst-pipe', isAlert);
+      }
+
+      if (isAlert && entry.mid) {
+        const beaconIcon = window.L.divIcon({
+          className: 'aquapilot-burst-beacon',
+          html: '🚨',
+          iconSize: [28, 28],
+          iconAnchor: [14, 14]
+        });
+        window.L.marker(entry.mid, { icon: beaconIcon, interactive: false })
+          .addTo(mapState.liveAlertGroup);
+      }
+    });
+
+    updateEngineerAndAlertBanners(activeIncidents);
+
+    if (allowEngineerAutofocus && mapState.config?.user_role === 'Engineer' &&
+        mapState.engineerFocusPipeId && !mapState.hasAutoFocusedEngineerJob) {
+      mapState.hasAutoFocusedEngineerJob = true;
+      focusPipeById(mapState.engineerFocusPipeId);
+    }
+  }
+
+  function toggleOptInMyLocation() {
+    if (!mapState.map || typeof window.L === 'undefined') return;
+    ensureLayerGroups();
+    if (mapState.myLocationEnabled) {
+      mapState.myLocationEnabled = false;
+      if (mapState.myLocationGroup) mapState.myLocationGroup.clearLayers();
+      updateEngineerAndAlertBanners(mapState.layersData?.alerts?.active_incidents || []);
+      setStatus('My Location hidden.', 'info');
+      return;
+    }
+
+    if (!navigator.geolocation) {
+      setStatus('Browser geolocation is unavailable in this environment.', 'warning');
+      return;
+    }
+
+    setStatus('Requesting browser location permission (opt-in)...', 'info');
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const lat = pos.coords.latitude;
+        const lon = pos.coords.longitude;
+        mapState.myLocationEnabled = true;
+        mapState.myLocationGroup.clearLayers();
+
+        const dotIcon = window.L.divIcon({
+          className: 'aquapilot-my-location-dot',
+          html: '',
+          iconSize: [16, 16],
+          iconAnchor: [8, 8]
+        });
+        window.L.marker([lat, lon], { icon: dotIcon })
+          .bindPopup('<strong>📍 My Location</strong> (Opt-in GPS)')
+          .addTo(mapState.myLocationGroup);
+        window.L.circle([lat, lon], {
+          radius: Math.min(250, pos.coords.accuracy || 40),
+          color: '#2563eb',
+          weight: 1,
+          fillOpacity: 0.10
+        }).addTo(mapState.myLocationGroup);
+
+        updateEngineerAndAlertBanners(mapState.layersData?.alerts?.active_incidents || []);
+        setStatus(`Showing My Location (${lat.toFixed(4)}, ${lon.toFixed(4)}).`, 'success');
+      },
+      (err) => {
+        mapState.myLocationEnabled = false;
+        setStatus(`Location permission denied or unavailable (${err.message}).`, 'warning');
+      },
+      { enableHighAccuracy: true, timeout: 8000 }
+    );
+  }
+
+  async function pollLiveMapAlerts() {
+    const tabEl = document.getElementById('tab-map');
+    if (!tabEl || !tabEl.classList.contains('active') || !mapState.map) return;
+
+    try {
+      const reqs = [fetch('/api/incidents'), fetch('/api/sensors/live')];
+      if (mapState.config?.user_role === 'Engineer') {
+        reqs.push(fetch('/api/workorders/my-jobs'));
+      }
+      const resList = await Promise.all(reqs);
+      const incList = resList[0].ok ? await resList[0].json() : [];
+      const liveSnap = resList[1].ok ? await resList[1].json() : null;
+      const jobsList = resList[2] && resList[2].ok ? await resList[2].json() : null;
+
+      const newBursts = new Set();
+      const newSuspected = new Set();
+      const activeIncidents = [];
+
+      const simBursts = liveSnap?.clock_state?.active_bursts || [];
+      simBursts.forEach((b) => {
+        if (b?.pipe_id) newBursts.add(String(b.pipe_id));
+      });
+
+      (Array.isArray(incList) ? incList : []).forEach((inc) => {
+        if (String(inc.status || '').toUpperCase() === 'CLOSED') return;
+        activeIncidents.push(inc);
+        if (inc.suspected_pipe_id) newSuspected.add(String(inc.suspected_pipe_id));
+        if (inc.actual_pipe_id) newSuspected.add(String(inc.actual_pipe_id));
+      });
+
+      // Update live telemetry numbers on cached nodes/pipes/sensors
+      const telemetry = liveSnap?.telemetry || {};
+      const pressures = telemetry.pressures || {};
+      const flows = telemetry.flows || {};
+      for (const entry of mapState.featureIndex.values()) {
+        const p = entry.props;
+        if (p.feature_type === 'pipe' && flows[p.id] !== undefined) p.flow_lps = Number(flows[p.id]).toFixed(2);
+        else if ((p.feature_type === 'junction' || p.feature_type === 'tank' || p.feature_type === 'reservoir') && pressures[p.id] !== undefined) {
+          p.pressure_m = Number(pressures[p.id]).toFixed(2);
+        } else if (p.feature_type === 'sensor') {
+          if (p.sensor_kind === 'pressure' && pressures[p.target_id] !== undefined) p.reading = Number(pressures[p.target_id]).toFixed(2);
+          if (p.sensor_kind === 'flow' && flows[p.target_id] !== undefined) p.reading = Number(flows[p.target_id]).toFixed(2);
+        }
+      }
+
+      if (Array.isArray(jobsList)) {
+        const jobPipes = new Set();
+        let firstFocus = null;
+        const activeJobs = [];
+        jobsList.forEach((w) => {
+          if (['DONE', 'COMPLETED', 'VERIFIED', 'CANCELLED', 'DECLINED'].includes(w.normalized_status)) return;
+          const pid = String(w.suspected_pipe_id || '').trim();
+          if (pid) {
+            jobPipes.add(pid);
+            if (!firstFocus) firstFocus = pid;
+          }
+          activeJobs.push({ id: w.id, pipe_id: pid, status: w.normalized_status || w.status });
+        });
+        mapState.engineerJobPipeSet = jobPipes;
+        mapState.engineerFocusPipeId = firstFocus;
+        mapState.engineerJobs = activeJobs;
+      }
+
+      mapState.burstPipeSet = newBursts;
+      mapState.suspectedPipeSet = newSuspected;
+      applyLiveAlertVisuals(activeIncidents, false);
+    } catch (_) {
+      // Resilient on transient poll failure
+    }
+  }
+
+  function startLivePolling() {
+    if (mapState.livePollTimer) return;
+    mapState.livePollTimer = setInterval(pollLiveMapAlerts, 3500);
+  }
+
+  function stopLivePolling() {
+    if (mapState.livePollTimer) {
+      clearInterval(mapState.livePollTimer);
+      mapState.livePollTimer = null;
+    }
   }
 
   async function fetchAndRenderLayers(flyTo = false) {
@@ -1361,6 +1658,9 @@
           }, 80);
           loadPlacementState(false);
         }
+        startLivePolling();
+      } else {
+        stopLivePolling();
       }
     };
 
@@ -1465,6 +1765,8 @@
             </div>
           </div>
 
+          <div id="mapEngineerBar" class="aquapilot-engineer-bar hidden"></div>
+          <div id="mapLiveBurstBanner" class="aquapilot-burst-banner hidden"></div>
           <div id="mapZoneLegend" class="aquapilot-zone-legend hidden"></div>
           <div id="mapSearchResults" class="aquapilot-map-results hidden"></div>
           <div id="mapStatusBanner" class="aquapilot-map-status hidden"></div>

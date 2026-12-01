@@ -331,3 +331,87 @@
   border-radius: 3px;
   pointer-events: none;
 }
+
+/* Phase 5: Live Burst Pulsing & Engineer Job Banner */
+@keyframes aquapilot-burst-pulse-kf {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.95;
+  }
+  50% {
+    transform: scale(1.45);
+    opacity: 0.35;
+  }
+  100% {
+    transform: scale(0.85);
+    opacity: 0.95;
+  }
+}
+
+#tab-map .aquapilot-burst-pipe {
+  stroke: #dc2626 !important;
+  stroke-linecap: round;
+  animation: aquapilot-pipe-flash-kf 1.1s ease-in-out infinite;
+}
+
+@keyframes aquapilot-pipe-flash-kf {
+  0%, 100% {
+    stroke-opacity: 0.98;
+  }
+  50% {
+    stroke-opacity: 0.38;
+  }
+}
+
+#tab-map .aquapilot-burst-beacon {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: rgba(220, 38, 38, 0.25);
+  border: 3px solid #dc2626;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  animation: aquapilot-burst-pulse-kf 1.2s ease-in-out infinite;
+}
+
+#tab-map .aquapilot-burst-banner {
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  margin-bottom: 10px;
+  background: #fef2f2;
+  border: 1px solid #ef4444;
+  color: #991b1b;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+#tab-map .aquapilot-engineer-bar {
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: 0.82rem;
+  margin-bottom: 10px;
+  background: #eff6ff;
+  border: 1px solid #3b82f6;
+  color: #1e3a8a;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+#tab-map .aquapilot-my-location-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #2563eb;
+  border: 3px solid #ffffff;
+  box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.35);
+}
