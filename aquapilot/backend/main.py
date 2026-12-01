@@ -19,12 +19,14 @@ from pydantic import BaseModel
 from . import store
 from . import engine
 from . import brain
+from . import maps
 from .hub import hub, broadcast_sync
 
 SECRET_KEY = "aquapilot-national-hackathon-secure-key"
 ALGORITHM = "HS256"
 
 app = FastAPI(title="AquaPilot API", version="1.0.0")
+app.include_router(maps.router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -383,12 +385,12 @@ ROLE_PERMISSIONS_MATRIX = {
         "LOAD_NETWORK", "TRIGGER_BURST", "VIEW_PLAN", "APPROVE_PLAN",
         "ASSIGN_ENGINEER", "REVIEW_VERIFICATION", "APPROVE_CLOSURE", "CLOSE_INCIDENT",
         "MANAGE_USERS", "MANAGE_NETWORKS", "UPDATE_SETTINGS", "VIEW_AUDIT",
-        "VIEW_HISTORY", "PUBLISH_NOTICES"
+        "VIEW_HISTORY", "PUBLISH_NOTICES", "SAVE_MAP_PLACEMENT"
     ],
     "Operator": [
         "LOAD_NETWORK", "TRIGGER_BURST", "VIEW_PLAN", "APPROVE_PLAN",
         "ASSIGN_ENGINEER", "REVIEW_VERIFICATION", "FORWARD_CLOSURE",
-        "VIEW_HISTORY", "PUBLISH_NOTICES"
+        "VIEW_HISTORY", "PUBLISH_NOTICES", "SAVE_MAP_PLACEMENT"
     ],
     "Engineer": [
         "VIEW_MY_JOBS", "ACCEPT_JOB", "DECLINE_JOB", "UPDATE_STEP",

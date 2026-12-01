@@ -135,6 +135,9 @@ Does NOT load heavy front-end frameworks like React or build pipelines.
     <button class="tab-btn hidden" id="adminTabBtn" data-tab="admin" onclick="switchTab('admin')">
       ⚙️ <span>Admin & Users</span>
     </button>
+    <button class="tab-btn hidden" id="mapTabBtn" data-tab="map" onclick="switchTab('map')">
+      🌍 <span>Map view</span>
+    </button>
   </nav>
 
   <!-- Main Content Body -->
@@ -1189,6 +1192,10 @@ Does NOT load heavy front-end frameworks like React or build pipelines.
         </div>
       </div>
     </section>
+
+    <section class="tab-content" id="tab-map">
+      <div id="mapViewRoot"></div>
+    </section>
   </main>
 
   <!-- Activity Detail Inspection Modal -->
@@ -1513,5 +1520,22 @@ Does NOT load heavy front-end frameworks like React or build pipelines.
   </div>
 
   <script src="/static/app.js?v=20261201d"></script>
+  <script>
+    (function () {
+      fetch('/api/map/config').then(r => r.ok ? r.json() : { enabled: false }).then(cfg => {
+        if (!cfg || !cfg.enabled) return;
+        const btn = document.getElementById('mapTabBtn');
+        if (btn) btn.classList.remove('hidden');
+        const link = document.createElement('link');
+        link.rel = 'stylesheet';
+        link.href = '/static/map.css';
+        document.head.appendChild(link);
+        const s = document.createElement('script');
+        s.src = '/static/map.js';
+        s.onload = () => { if (window.initAquaMapView) window.initAquaMapView(cfg); };
+        document.body.appendChild(s);
+      }).catch(() => {});
+    })();
+  </script>
 </body>
 </html>
