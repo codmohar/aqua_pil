@@ -1,0 +1,163 @@
+; =============================================================================
+; AquaPilot hackathon demo network: Nandagokula / Vijayanagar, Mysuru
+; =============================================================================
+; MODEL TYPE: SYNTHETIC, MAP-INFERRED DEMONSTRATION ONLY
+; SOURCE: visible landmarks and road geometry in the supplied map screenshot.
+; This file DOES NOT represent surveyed underground pipe routes, utility valve
+; locations, real elevations, actual pipe diameters, or real customer demand.
+; It must not be used to operate any real water infrastructure.
+;
+; Visible reference landmarks represented here:
+;   - Vijayanagar Water Tank (assumed fixed-head source)
+;   - High Tension Double Road / 7th Main Road / Contour Road / KRS Road
+;   - Nandagokula and Gokulam residential areas
+;   - E.S.I. Hospital (critical facility)
+;   - Nova IVF Fertility Centre (critical health facility)
+;   - Mysore New Goods Terminal area
+;   - Vijayanagar, Brindavan Extension and Gokulam service areas
+;
+; Coordinates are local schematic metres inferred from the screenshot, with
+; x increasing eastward and y increasing northward. Elevations and demands are
+; reasonable demo assumptions, not surveyed values.
+; =============================================================================
+
+[TITLE]
+; AquaPilot Map-Inferred Demo: Nandagokula / Vijayanagar, Mysuru
+; Purpose: live hackathon demonstration of burst detection and response.
+
+[OPTIONS]
+ UNITS               LPS
+ HEADLOSS            H-W
+ DEMAND MODEL        PDA
+ MINIMUM PRESSURE    0
+ REQUIRED PRESSURE   15
+ PRESSURE EXPONENT   0.5
+ QUALITY             NONE
+ TRIALS              80
+ ACCURACY            0.001
+ EMITTER EXPONENT    0.5
+
+[TIMES]
+ DURATION            24:00
+ HYDRAULIC TIMESTEP  1:00
+ PATTERN TIMESTEP    1:00
+ REPORT TIMESTEP     1:00
+ START CLOCKTIME     0:00
+
+[JUNCTIONS]
+;ID                    Elevation  Demand  Pattern  ; Visible area / assumed use
+J_VJ_WEST              151        0.80    PAT_DAY  ; Vijayanagar residential west
+J_VJ_CENTRAL           151        1.20    PAT_DAY  ; Vijayanagar central junction
+J_HIGH_TENSION         152        0.70    PAT_DAY  ; High Tension Double Road
+J_NANDA_WEST           151        1.00    PAT_DAY  ; Nandagokula west
+J_NANDA_CENTRAL        152        1.30    PAT_DAY  ; Nandagokula central
+J_NANDA_NORTH          153        0.80    PAT_DAY  ; Nandagokula north
+J_7TH_MAIN_WEST        152        0.90    PAT_DAY  ; 7th Main Road west
+J_7TH_MAIN_EAST        153        1.00    PAT_DAY  ; 7th Main Road east
+J_GOKULAM_CENTRAL      152        1.10    PAT_DAY  ; Gokulam residential
+J_GOKULAM_SOUTH        151        1.20    PAT_DAY  ; Gokulam 1st Stage
+J_CONTOUR_NORTH        154        0.70    PAT_DAY  ; Contour Road north
+J_CONTOUR_CENTRAL      153        0.90    PAT_DAY  ; Contour Road central
+J_KRS_NORTH            155        0.60    PAT_DAY  ; KRS Road north
+J_KRS_CENTRAL          154        0.90    PAT_DAY  ; KRS Road central
+J_BRINDAVAN            154        1.00    PAT_DAY  ; Brindavan Extension
+J_TERMINAL             153        0.65    PAT_DAY  ; Mysore New Goods Terminal area
+J_HOSP_ESI             154        0.55    PAT_HOSP ; E.S.I. Hospital - critical
+J_HEALTH_NOVA          152        0.35    PAT_HOSP ; Nova IVF centre - critical
+J_BAKERY               152        0.20    PAT_DAY  ; Local commercial demand
+J_SOUTH_GATE           150        0.50    PAT_DAY  ; South network entry/connection
+
+[RESERVOIRS]
+;ID                    Head       Pattern  ; Assumed source, based on map landmark
+RES_VJ_WATER_TANK      181                ; Vijayanagar Water Tank (assumed head)
+
+[PIPES]
+;ID                    Node1               Node2               Length  Diameter  Roughness  MinorLoss  Status  ; inferred corridor
+P_SOURCE_W              RES_VJ_WATER_TANK   J_VJ_WEST            180     250       130        0          Open    ; assumed outlet main
+P_VJ_W_C                J_VJ_WEST           J_VJ_CENTRAL         260     200       130        0          Open    ; Vijayanagar internal road
+P_VJ_C_HT               J_VJ_CENTRAL        J_HIGH_TENSION       330     250       130        0          Open    ; High Tension Double Road
+P_HT_NW                 J_HIGH_TENSION      J_NANDA_WEST         240     200       130        0          Open    ; west Nandagokula feeder
+P_NW_NC                 J_NANDA_WEST        J_NANDA_CENTRAL      260     180       130        0          Open    ; Nandagokula local main
+P_NC_NN                 J_NANDA_CENTRAL     J_NANDA_NORTH        220     150       130        0          Open    ; Nandagokula north branch
+P_NN_CN                 J_NANDA_NORTH       J_CONTOUR_NORTH      250     150       130        0          Open    ; Contour Road connection
+P_CN_CC                 J_CONTOUR_NORTH     J_CONTOUR_CENTRAL    300     200       130        0          Open    ; Contour Road
+P_CC_GC                 J_CONTOUR_CENTRAL   J_GOKULAM_CENTRAL     280     180       130        0          Open    ; Gokulam connection
+P_GC_GS                 J_GOKULAM_CENTRAL   J_GOKULAM_SOUTH       240     150       130        0          Open    ; Gokulam 1st Stage
+P_GS_SG                 J_GOKULAM_SOUTH     J_SOUTH_GATE          280     150       130        0          Open    ; south feeder
+P_SG_BAK                J_SOUTH_GATE        J_BAKERY              180     100       130        0          Open    ; 1st Main commercial branch
+P_BAK_NOVA              J_BAKERY            J_HEALTH_NOVA         260     100       130        0          Open    ; health-centre branch
+P_NOVA_KC               J_HEALTH_NOVA       J_KRS_CENTRAL         260     150       130        0          Open    ; east health loop
+P_KC_KN                 J_KRS_CENTRAL       J_KRS_NORTH           330     200       130        0          Open    ; KRS Road
+P_KN_ESI                J_KRS_NORTH         J_HOSP_ESI            190     150       130        0          Open    ; E.S.I. Hospital branch
+P_ESI_BR                J_HOSP_ESI          J_BRINDAVAN           260     150       130        0          Open    ; Brindavan Extension
+P_BR_TERM               J_BRINDAVAN         J_TERMINAL            380     180       130        0          Open    ; Vivekananda Road to terminal
+P_TERM_KC               J_TERMINAL          J_KRS_CENTRAL         320     150       130        0          Open    ; east distribution loop
+P_NC_7W                 J_NANDA_CENTRAL     J_7TH_MAIN_WEST       220     150       130        0          Open    ; 7th Main Road west
+P_7W_7E                 J_7TH_MAIN_WEST     J_7TH_MAIN_EAST       330     180       130        0          Open    ; 7th Main Road
+P_7E_KC                 J_7TH_MAIN_EAST     J_KRS_CENTRAL         300     180       130        0          Open    ; 7th Main to KRS Road
+P_NC_CC                 J_NANDA_CENTRAL     J_CONTOUR_CENTRAL     360     150       130        0          Open    ; internal resilience link
+P_7E_BR                 J_7TH_MAIN_EAST     J_BRINDAVAN           280     150       130        0          Open    ; Brindavan loop
+P_VJ_NW                 J_VJ_CENTRAL        J_NANDA_WEST          290     150       130        0          Open    ; alternate west loop
+
+[VALVES]
+;ID                    Node1               Node2               Diameter  Type  Setting  MinorLoss  ; proposed/illustrative only
+V_ISO_WEST              J_HIGH_TENSION      J_NANDA_WEST          200       TCV   1.0      0          ; proposed isolation point
+V_ISO_CENTRAL           J_NANDA_CENTRAL     J_7TH_MAIN_WEST       150       TCV   1.0      0          ; proposed isolation point
+V_ISO_EAST              J_7TH_MAIN_EAST     J_KRS_CENTRAL         180       TCV   1.0      0          ; proposed isolation point
+V_ISO_HOSP              J_KRS_NORTH         J_HOSP_ESI            150       TCV   1.0      0          ; hospital branch isolation
+
+[DEMANDS]
+;Junction              Demand  Pattern   Category
+J_HOSP_ESI              0.55    PAT_HOSP  Critical health facility
+J_HEALTH_NOVA            0.35    PAT_HOSP  Critical health facility
+
+[PATTERNS]
+;ID       Multipliers for each hour from 00:00 to 23:00
+PAT_DAY   0.55 0.50 0.48 0.48 0.52 0.70 1.05 1.30 1.20 1.05 0.95 0.90
+PAT_DAY   0.92 0.95 1.00 1.05 1.15 1.30 1.45 1.35 1.10 0.90 0.70 0.60
+PAT_HOSP  0.85 0.82 0.80 0.80 0.82 0.88 0.98 1.08 1.10 1.05 1.02 1.00
+PAT_HOSP  1.00 1.02 1.05 1.08 1.10 1.15 1.18 1.15 1.08 1.00 0.92 0.88
+
+[COORDINATES]
+;Node                  X       Y       ; local schematic metres; map-inferred, not survey coordinates
+RES_VJ_WATER_TANK      120     540
+J_VJ_WEST              180     470
+J_VJ_CENTRAL           330     450
+J_HIGH_TENSION         470     570
+J_NANDA_WEST           550     490
+J_NANDA_CENTRAL        720     460
+J_NANDA_NORTH          720     650
+J_7TH_MAIN_WEST        790     400
+J_7TH_MAIN_EAST        1030    430
+J_GOKULAM_CENTRAL      900     270
+J_GOKULAM_SOUTH        920     100
+J_CONTOUR_NORTH        910     670
+J_CONTOUR_CENTRAL      850     370
+J_KRS_NORTH            1110    720
+J_KRS_CENTRAL          1110    430
+J_BRINDAVAN            1260    600
+J_TERMINAL             1490    470
+J_HOSP_ESI             1170    650
+J_HEALTH_NOVA          1160    130
+J_BAKERY               1010    190
+J_SOUTH_GATE           810     120
+
+[VERTICES]
+;Link                  X       Y
+P_SOURCE_W              135     510
+P_HT_NW                 510     540
+P_NN_CN                 800     675
+P_CC_GC                 875     315
+P_BR_TERM               1410    520
+P_NC_CC                 790     430
+
+[STATUS]
+; All pipes and proposed valves start open for the demo.
+
+[REPORT]
+ STATUS     YES
+ SUMMARY    YES
+ NODES      ALL
+ LINKS      ALL
+
+[END]
