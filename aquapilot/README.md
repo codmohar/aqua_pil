@@ -116,9 +116,31 @@ python aquapilot/test_e2e_clickthrough.py
 # Run Network-Agnostic Backend Tests (Net1, Net2, Net3, and custom uploads):
 python -m unittest aquapilot/test_network_agnostic.py
 
-# Run Role Authentication & Security Matrix Tests:
-python -m unittest aquapilot/test_phase3_login.py
+# Run Optional Real-World Map View Tests (flag off/on, placement math, click-safety, roles):
+python -m unittest aquapilot/test_map_layer.py
 ```
+
+---
+
+## 🗺️ Optional Real-World Map View (`MAP_ENABLED`)
+
+AquaPilot includes an optional, strictly isolated geographic map overlay (`aquapilot/backend/maps.py`, `aquapilot/frontend/map.js`, `aquapilot/frontend/map.css`) controlled by `.env` configuration (`aquapilot/.env`, default `MAP_ENABLED=false`). When `MAP_ENABLED=false`, no map code loads and the application behaves identically to baseline.
+
+### `.env` Configuration (Server-Side Only)
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `MAP_ENABLED` | `false` | Enables the lazy **Map view** tab and `/api/map/*` routes when `true`. |
+| `TILE_URL_TEMPLATE` | `https://tile.openstreetmap.org/{z}/{x}/{y}.png` | Primary Streets tile template. |
+| `TILE_API_KEY` | *(empty)* | Optional tile key; when set, tiles are proxied through `/api/map/tiles/*` so secrets never reach the browser (or restrict public browser keys by HTTP referrer domain). |
+| `GEOCODER_USER_AGENT` | `AquaPilot/1.0 (municipal-water-twin)` | Required User-Agent sent to Nominatim (rate-limited to 1 req/s with caching). |
+| `GEMINI_API_KEY` | *(empty)* | Optional server-side key enabling *"Describe my area in words"* and *"Explain this placement"* (`POST /api/map/ai/describe`, text-only, 10s timeout). Never exposed to the browser. |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | Configurable Gemini model ID. |
+
+### Placement Modes & Role Rules
+- **WGS84 Auto-Detect**: Networks with valid real-world lat/long coordinates display directly; schematic networks default to **Fit to area** (uniform local metric `cos(latitude)` scaling preserving aspect ratio) with fine-tune move/scale/rotation handles.
+- **Two-Point Anchor & Optional EPSG**: Align two selected nodes within `< 1 m` via similarity transform, or project using an EPSG code (shown only when `pyproj` is installed).
+- **Disclaimer**: Non-survey overlays always show *"Approximate placement. Verify against a GIS survey before field use"*.
+- **RBAC**: All signed-in roles can view the map; only **Admin** and **Operator** (`SAVE_MAP_PLACEMENT`) can save or edit placements (`Viewer` and `Engineer` receive HTTP `403`). **Engineers** see a read-only map focused on their assigned job pipe with optional opt-in *"Show My Location"*.
 
 ---
 
@@ -128,6 +150,7 @@ python -m unittest aquapilot/test_phase3_login.py
 aquapilot/
 ├── backend/
 │   ├── main.py       # FastAPI application, REST endpoints, auth guards, file serving
+│   ├── maps.py       # Optional real-world Map View router, geocoder proxy, placement math, Gemini helpers
 │   ├── engine.py     # WNTR/EPANET simulation, split-pipe PDD, Decision Arena
 │   ├── brain.py      # Relative anomaly detection, blind localisation, priority scoring
 │   ├── store.py      # SQLite database (WAL mode), users, networks, incidents
@@ -138,6 +161,8 @@ aquapilot/
 │   ├── console.html  # Control room digital twin console (Native SVG renderer, Decision Arena)
 │   ├── engineer.html # Mobile-first field engineer PWA (siren alerts, 7-step stepper, SVG field map)
 │   ├── app.js        # Console frontend logic, SVG vector rendering, WebSocket sync, fetch auth
+│   ├── map.js        # Lazy-loaded Leaflet real-world Map View controller (Canvas mode > 2,000 pipes)
+│   ├── map.css       # Scoped #tab-map styles
 │   ├── style.css     # Accessible municipal CSS design system
 │   ├── sw.js         # Service Worker for offline PWA caching & push
 │   └── manifest.json # PWA install manifest
@@ -147,6 +172,7 @@ aquapilot/
 │   ├── photos/       # Field engineer evidence uploads
 │   └── scenarios.json# Pre-computed network scenarios
 ├── test_e2e_clickthrough.py # Playwright automated click-through test suite
+├── test_map_layer.py        # Optional real-world Map View verification suite
 ├── requirements.txt  # Python package dependencies (pinned)
 └── README.md         # Plain-English technical documentation
 ```

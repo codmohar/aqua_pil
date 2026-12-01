@@ -2007,7 +2007,7 @@
           <!-- Area Search & Map Transparency Bar -->
           <div class="aquapilot-map-toolbar">
             <div class="aquapilot-map-search-group">
-              <input type="text" id="mapSearchInput" class="input-text" placeholder="Search area, ward, or city (e.g. Indiranagar, Bengaluru)">
+              <input type="text" id="mapSearchInput" class="input-text" placeholder="Search municipal area, ward, district, or city...">
               <button type="button" id="mapSearchBtn" class="btn btn-primary btn-sm">🔍 Search Area</button>
               <button type="button" id="mapAiDescribeToggleBtn" class="btn btn-outline btn-sm ${config?.gemini_available ? '' : 'hidden'}">✨ Describe my area in words</button>
               <button type="button" id="mapAiExplainBtn" class="btn btn-outline btn-sm ${config?.gemini_available ? '' : 'hidden'}">✨ Explain this placement</button>
@@ -2094,7 +2094,7 @@
           </div>
 
           <div id="mapAiDescribeBox" class="aquapilot-ai-box hidden">
-            <input type="text" id="mapAiSentenceInput" class="input-text" style="flex:1; min-width:240px;" placeholder="e.g. Residential water zone near Indiranagar 100ft Road in east Bengaluru">
+            <input type="text" id="mapAiSentenceInput" class="input-text" style="flex:1; min-width:240px;" placeholder="Describe your service area, ward, or neighborhood in plain words...">
             <button type="button" id="mapAiConvertBtn" class="btn btn-primary btn-sm">✨ Find Area</button>
           </div>
           <div id="mapAiSummaryCard" class="aquapilot-ai-summary hidden"></div>
