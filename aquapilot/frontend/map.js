@@ -1,4 +1,4 @@
-// AquaPilot Optional Real-World Map View Controller (Phase 2)
+// AquaPilot Optional Real-World Map View Controller (Phase 3: Placement)
 // Loaded lazily ONLY when /api/map/config returns { enabled: true }.
 // Wrapped in try/catch so Leaflet/tile/geocoder errors stay isolated inside #tab-map.
 
@@ -7,19 +7,40 @@
   const LEAFLET_JS_URL = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js';
   const LEAFLET_FALLBACK_CSS_URL = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
   const LEAFLET_FALLBACK_JS_URL = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
+  const APPROX_DISCLAIMER = 'Approximate placement. Verify against a GIS survey before field use';
+  const M_PER_DEG_LAT = 111320.0;
 
   const mapState = {
     config: null,
     map: null,
     tileLayer: null,
     bboxRect: null,
+    placementGroup: null,
+    footprintPoly: null,
+    centerMarker: null,
+    swMarker: null,
+    neMarker: null,
     tileOpacity: 0.60,
     basemapStyle: 'streets',
     isMapHidden: false,
     tilesFailedCount: 0,
     leafletLoaded: false,
     initialized: false,
-    pendingObserver: null
+    pendingObserver: null,
+    // Phase 3 placement state
+    placement: null,
+    rawBounds: null,
+    networkId: null,
+    networkName: '',
+    networkVersion: 1,
+    areaName: '',
+    mode: 'fit_to_area',
+    draftBbox: null,
+    initialDraftBbox: null,
+    scaleMultiplier: 1.0,
+    rotationDeg: 0.0,
+    drawMode: false,
+    drawFirstCorner: null
   };
 
   function setStatus(msg, type = 'info') {
@@ -141,6 +162,322 @@
     updateAttributionBar();
   }
 
+  // --- Phase 3: Local Metric Aspect-Preserving Transform & Placement ---
+
+  function metersPerDegLon(lat) {
+    const clamped = Math.max(-85, Math.min(85, Number(lat) || 0));
+    return M_PER_DEG_LAT * Math.max(0.05, Math.cos((clamped * Math.PI) / 180.0));
+  }
+
+  function shrinkGeocodeBbox(bb) {
+    const cLat = (bb.south + bb.north) / 2.0;
+    const cLon = (bb.west + bb.east) / 2.0;
+    const halfLat = Math.max(0.004, Math.min(0.06, (bb.north - bb.south) * 0.22));
+    const halfLon = Math.max(0.004, Math.min(0.06, (bb.east - bb.west) * 0.22));
+    return {
+      south: Number(Math.max(-85, cLat - halfLat).toFixed(6)),
+      north: Number(Math.min(85, cLat + halfLat).toFixed(6)),
+      west: Number(Math.max(-180, cLon - halfLon).toFixed(6)),
+      east: Number(Math.min(180, cLon + halfLon).toFixed(6))
+    };
+  }
+
+  function transformXYToLatLonLocal(x, y, bbox, rawBounds, scaleMult, rotDeg) {
+    const rb = rawBounds || { min_x: 0, max_x: 100, min_y: 0, max_y: 100, width: 100, height: 100, cx: 50, cy: 50 };
+    const cLat = (bbox.south + bbox.north) / 2.0;
+    const cLon = (bbox.west + bbox.east) / 2.0;
+    const mLon = metersPerDegLon(cLat);
+    const bboxWm = Math.max(1.0, (bbox.east - bbox.west) * mLon);
+    const bboxHm = Math.max(1.0, (bbox.north - bbox.south) * M_PER_DEG_LAT);
+    const rawW = Math.max(Number(rb.width) || 1.0, 1e-6);
+    const rawH = Math.max(Number(rb.height) || 1.0, 1e-6);
+
+    const uniformScale = (Number(scaleMult) || 1.0) * Math.min(bboxWm / rawW, bboxHm / rawH);
+    const rad = ((Number(rotDeg) || 0.0) * Math.PI) / 180.0;
+    const cosR = Math.cos(rad);
+    const sinR = Math.sin(rad);
+
+    const dxRaw = x - Number(rb.cx || 0);
+    const dyRaw = y - Number(rb.cy || 0);
+    const eastM = uniformScale * (dxRaw * cosR - dyRaw * sinR);
+    const northM = uniformScale * (dxRaw * sinR + dyRaw * cosR);
+
+    return [
+      Math.max(-85, Math.min(85, cLat + northM / M_PER_DEG_LAT)),
+      Math.max(-180, Math.min(180, cLon + eastM / mLon))
+    ];
+  }
+
+  function updatePlacementUIState() {
+    const discEl = document.getElementById('mapApproxDisclaimer');
+    const infoBadge = document.getElementById('mapPlacementInfoBadge');
+    const editControls = document.getElementById('mapPlacementEditControls');
+    const readOnlyNote = document.getElementById('mapPlacementReadOnlyNote');
+    const scaleSlider = document.getElementById('mapScaleSlider');
+    const scaleVal = document.getElementById('mapScaleVal');
+    const rotSlider = document.getElementById('mapRotationSlider');
+    const rotVal = document.getElementById('mapRotationVal');
+
+    const isDirect = mapState.mode === 'wgs84_direct';
+    if (discEl) {
+      discEl.classList.toggle('wgs84-exact', isDirect);
+      discEl.innerHTML = isDirect
+        ? `<span>✅ Native WGS84 coordinates detected — placed directly without scaling.</span>`
+        : `<span>⚠️ <strong>${APPROX_DISCLAIMER}</strong></span>`;
+    }
+
+    if (infoBadge) {
+      const savedTxt = mapState.placement?.saved
+        ? `Saved (${mapState.placement.created_by || 'Admin'})`
+        : (mapState.draftBbox ? 'Draft (unsaved)' : 'Needs area placement');
+      infoBadge.textContent = `${mapState.networkName || mapState.networkId || 'Active Network'} • v${mapState.networkVersion} • ${savedTxt}`;
+    }
+
+    const canEdit = Boolean(mapState.config?.can_edit) && !isDirect;
+    if (editControls) editControls.classList.toggle('hidden', !canEdit);
+    if (readOnlyNote) {
+      if (isDirect) {
+        readOnlyNote.textContent = 'WGS84 direct coordinates';
+        readOnlyNote.classList.remove('hidden');
+      } else if (!mapState.config?.can_edit) {
+        readOnlyNote.textContent = '🔒 Read-only placement (Admin/Operator can adjust)';
+        readOnlyNote.classList.remove('hidden');
+      } else {
+        readOnlyNote.classList.add('hidden');
+      }
+    }
+
+    if (scaleSlider) scaleSlider.value = String(Math.round((mapState.scaleMultiplier || 1.0) * 100));
+    if (scaleVal) scaleVal.textContent = `${(mapState.scaleMultiplier || 1.0).toFixed(2)}x`;
+    if (rotSlider) rotSlider.value = String(Math.round(mapState.rotationDeg || 0));
+    if (rotVal) rotVal.textContent = `${Math.round(mapState.rotationDeg || 0)}°`;
+  }
+
+  function renderPlacementLayers(flyTo = false) {
+    if (!mapState.map || typeof window.L === 'undefined') return;
+    if (!mapState.placementGroup) {
+      mapState.placementGroup = window.L.layerGroup().addTo(mapState.map);
+    }
+    mapState.placementGroup.clearLayers();
+    mapState.bboxRect = null;
+    mapState.footprintPoly = null;
+    mapState.centerMarker = null;
+    mapState.swMarker = null;
+    mapState.neMarker = null;
+
+    const bb = mapState.draftBbox;
+    if (!bb) return;
+
+    const bounds = window.L.latLngBounds([bb.south, bb.west], [bb.north, bb.east]);
+    mapState.bboxRect = window.L.rectangle(bounds, {
+      color: '#0284c7',
+      weight: 2,
+      dashArray: '6 4',
+      fillOpacity: 0.05
+    }).addTo(mapState.placementGroup);
+
+    // Draw rotated & aspect-preserving network bounding footprint preview
+    const rb = mapState.rawBounds;
+    if (rb && mapState.mode !== 'wgs84_direct') {
+      const cornersRaw = [
+        [rb.min_x, rb.min_y],
+        [rb.max_x, rb.min_y],
+        [rb.max_x, rb.max_y],
+        [rb.min_x, rb.max_y]
+      ];
+      const cornersLatLng = cornersRaw.map(([x, y]) =>
+        transformXYToLatLonLocal(x, y, bb, rb, mapState.scaleMultiplier, mapState.rotationDeg)
+      );
+      mapState.footprintPoly = window.L.polygon(cornersLatLng, {
+        color: '#059669',
+        weight: 2,
+        fillColor: '#10b981',
+        fillOpacity: 0.14
+      }).addTo(mapState.placementGroup);
+    }
+
+    // Draggable Move & Resize handles for Admin / Operator
+    if (mapState.config?.can_edit && mapState.mode !== 'wgs84_direct') {
+      const cLat = (bb.south + bb.north) / 2.0;
+      const cLon = (bb.west + bb.east) / 2.0;
+
+      const moveIcon = window.L.divIcon({
+        className: 'aquapilot-drag-handle',
+        html: '✋',
+        iconSize: [22, 22],
+        iconAnchor: [11, 11]
+      });
+      mapState.centerMarker = window.L.marker([cLat, cLon], { icon: moveIcon, draggable: true })
+        .bindTooltip('Drag to move network placement')
+        .addTo(mapState.placementGroup);
+
+      mapState.centerMarker.on('drag', (ev) => {
+        const pos = ev.target.getLatLng();
+        const halfLat = (mapState.draftBbox.north - mapState.draftBbox.south) / 2.0;
+        const halfLon = (mapState.draftBbox.east - mapState.draftBbox.west) / 2.0;
+        mapState.draftBbox = {
+          south: Number(Math.max(-85, pos.lat - halfLat).toFixed(6)),
+          north: Number(Math.min(85, pos.lat + halfLat).toFixed(6)),
+          west: Number(Math.max(-180, pos.lng - halfLon).toFixed(6)),
+          east: Number(Math.min(180, pos.lng + halfLon).toFixed(6))
+        };
+        updatePlacementOverlayGeometryOnly();
+      });
+      mapState.centerMarker.on('dragend', () => renderPlacementLayers(false));
+
+      const cornerIcon = window.L.divIcon({
+        className: 'aquapilot-corner-handle',
+        html: '',
+        iconSize: [14, 14],
+        iconAnchor: [7, 7]
+      });
+
+      mapState.swMarker = window.L.marker([bb.south, bb.west], { icon: cornerIcon, draggable: true })
+        .bindTooltip('Drag SW corner to resize')
+        .addTo(mapState.placementGroup);
+      mapState.swMarker.on('drag', (ev) => {
+        const pos = ev.target.getLatLng();
+        const cur = mapState.draftBbox;
+        mapState.draftBbox = {
+          south: Number(Math.min(cur.north - 0.0005, Math.max(-85, pos.lat)).toFixed(6)),
+          north: cur.north,
+          west: Number(Math.min(cur.east - 0.0005, Math.max(-180, pos.lng)).toFixed(6)),
+          east: cur.east
+        };
+        updatePlacementOverlayGeometryOnly();
+      });
+      mapState.swMarker.on('dragend', () => renderPlacementLayers(false));
+
+      mapState.neMarker = window.L.marker([bb.north, bb.east], { icon: cornerIcon, draggable: true })
+        .bindTooltip('Drag NE corner to resize')
+        .addTo(mapState.placementGroup);
+      mapState.neMarker.on('drag', (ev) => {
+        const pos = ev.target.getLatLng();
+        const cur = mapState.draftBbox;
+        mapState.draftBbox = {
+          south: cur.south,
+          north: Number(Math.max(cur.south + 0.0005, Math.min(85, pos.lat)).toFixed(6)),
+          west: cur.west,
+          east: Number(Math.max(cur.west + 0.0005, Math.min(180, pos.lng)).toFixed(6))
+        };
+        updatePlacementOverlayGeometryOnly();
+      });
+      mapState.neMarker.on('dragend', () => renderPlacementLayers(false));
+    }
+
+    if (flyTo) {
+      mapState.map.flyToBounds(bounds, { padding: [32, 32], maxZoom: 16 });
+    }
+  }
+
+  function updatePlacementOverlayGeometryOnly() {
+    const bb = mapState.draftBbox;
+    if (!bb) return;
+    if (mapState.bboxRect) {
+      mapState.bboxRect.setBounds([[bb.south, bb.west], [bb.north, bb.east]]);
+    }
+    if (mapState.footprintPoly && mapState.rawBounds && mapState.mode !== 'wgs84_direct') {
+      const rb = mapState.rawBounds;
+      const cornersLatLng = [
+        [rb.min_x, rb.min_y],
+        [rb.max_x, rb.min_y],
+        [rb.max_x, rb.max_y],
+        [rb.min_x, rb.max_y]
+      ].map(([x, y]) => transformXYToLatLonLocal(x, y, bb, rb, mapState.scaleMultiplier, mapState.rotationDeg));
+      mapState.footprintPoly.setLatLngs(cornersLatLng);
+    }
+    if (mapState.centerMarker) {
+      mapState.centerMarker.setLatLng([(bb.south + bb.north) / 2.0, (bb.west + bb.east) / 2.0]);
+    }
+    if (mapState.swMarker) mapState.swMarker.setLatLng([bb.south, bb.west]);
+    if (mapState.neMarker) mapState.neMarker.setLatLng([bb.north, bb.east]);
+  }
+
+  async function loadPlacementState(flyIfSaved = true) {
+    try {
+      const res = await fetch('/api/map/placement');
+      if (!res.ok) return;
+      const data = await res.json();
+      mapState.placement = data;
+      mapState.networkId = data.network_id;
+      mapState.networkName = data.network_name || data.network_id;
+      mapState.networkVersion = data.network_version || 1;
+      mapState.areaName = data.area_name || '';
+      mapState.mode = data.mode || 'fit_to_area';
+      mapState.rawBounds = data.raw_bounds || null;
+
+      if (data.mode === 'wgs84_direct' && data.bbox) {
+        mapState.draftBbox = { ...data.bbox };
+        mapState.initialDraftBbox = { ...data.bbox };
+        mapState.scaleMultiplier = 1.0;
+        mapState.rotationDeg = 0.0;
+        updatePlacementUIState();
+        renderPlacementLayers(flyIfSaved);
+        setStatus(`Native WGS84 coordinates detected for ${mapState.networkName}.`, 'success');
+      } else if (data.saved && data.bbox) {
+        mapState.draftBbox = { ...data.bbox };
+        mapState.initialDraftBbox = { ...data.bbox };
+        mapState.scaleMultiplier = Number(data.transform?.scale_multiplier || 1.0);
+        mapState.rotationDeg = Number(data.transform?.rotation_deg || 0.0);
+        updatePlacementUIState();
+        renderPlacementLayers(flyIfSaved);
+      } else {
+        mapState.draftBbox = null;
+        mapState.initialDraftBbox = null;
+        mapState.scaleMultiplier = 1.0;
+        mapState.rotationDeg = 0.0;
+        updatePlacementUIState();
+        renderPlacementLayers(false);
+        setStatus(`No saved placement yet for "${mapState.networkName}". Search an area or click "Fit Here" to place.`, 'info');
+      }
+    } catch (err) {
+      setStatus(`Could not load placement metadata (${err.message}).`, 'warning');
+    }
+  }
+
+  async function saveCurrentPlacement() {
+    if (!mapState.draftBbox) {
+      setStatus('Please search an area, click "Fit Here", or draw a placement box first.', 'warning');
+      return;
+    }
+    const saveBtn = document.getElementById('mapSavePlacementBtn');
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = '⏳ Saving...';
+    }
+    try {
+      const res = await fetch('/api/map/placement', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: mapState.mode === 'wgs84_direct' ? 'wgs84_direct' : 'fit_to_area',
+          area_name: mapState.areaName,
+          bbox: mapState.draftBbox,
+          transform: {
+            bbox: mapState.draftBbox,
+            scale_multiplier: mapState.scaleMultiplier,
+            rotation_deg: mapState.rotationDeg
+          }
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || `Failed to save placement (${res.status})`);
+      }
+      mapState.placement = data;
+      mapState.initialDraftBbox = { ...data.bbox };
+      updatePlacementUIState();
+      setStatus(`Saved placement for ${mapState.networkName} v${mapState.networkVersion}.`, 'success');
+    } catch (err) {
+      setStatus(err.message || 'Failed to save placement.', 'error');
+    } finally {
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = '💾 Save Placement';
+      }
+    }
+  }
+
   async function initLeafletInstance() {
     const canvasEl = document.getElementById('mapLeafletCanvas');
     if (!canvasEl || mapState.map) return;
@@ -154,9 +491,41 @@
         zoomControl: true
       });
       applyBasemapLayer();
+
+      mapState.map.on('click', (e) => {
+        if (!mapState.drawMode) return;
+        if (!mapState.drawFirstCorner) {
+          mapState.drawFirstCorner = e.latlng;
+          setStatus('Click opposite corner on the map to complete placement box...', 'info');
+        } else {
+          const a = mapState.drawFirstCorner;
+          const b = e.latlng;
+          mapState.drawMode = false;
+          mapState.drawFirstCorner = null;
+          const drawBtn = document.getElementById('mapDrawBoxBtn');
+          if (drawBtn) drawBtn.textContent = '✏️ Draw Box';
+          if (Math.abs(a.lat - b.lat) < 0.0002 || Math.abs(a.lng - b.lng) < 0.0002) {
+            setStatus('Drawn box was too tiny. Drag a larger rectangle.', 'warning');
+            return;
+          }
+          mapState.draftBbox = {
+            south: Number(Math.min(a.lat, b.lat).toFixed(6)),
+            north: Number(Math.max(a.lat, b.lat).toFixed(6)),
+            west: Number(Math.min(a.lng, b.lng).toFixed(6)),
+            east: Number(Math.max(a.lng, b.lng).toFixed(6))
+          };
+          mapState.scaleMultiplier = 1.0;
+          mapState.rotationDeg = 0.0;
+          updatePlacementUIState();
+          renderPlacementLayers(false);
+          setStatus('Placement rectangle drawn. Drag handles/sliders to fine-tune, then click Save Placement.', 'success');
+        }
+      });
+
       setTimeout(() => {
         if (mapState.map) mapState.map.invalidateSize();
       }, 150);
+      await loadPlacementState(true);
     } catch (err) {
       setOfflineTileWarning(true, '⚠️ Map tiles need internet (Leaflet unavailable offline)');
       setStatus(`Map library could not load (${err.message}). Other AquaPilot screens continue working normally.`, 'warning');
@@ -239,18 +608,23 @@
   function focusGeocodeResult(item) {
     if (!item || !item.bbox) return;
     const bb = item.bbox;
-    if (mapState.map && typeof window.L !== 'undefined') {
-      const bounds = window.L.latLngBounds([bb.south, bb.west], [bb.north, bb.east]);
-      mapState.map.flyToBounds(bounds, { padding: [24, 24], maxZoom: 16 });
-      if (mapState.bboxRect) {
-        mapState.map.removeLayer(mapState.bboxRect);
+    mapState.areaName = item.display_name || mapState.areaName;
+
+    if (mapState.mode !== 'wgs84_direct') {
+      mapState.draftBbox = shrinkGeocodeBbox(bb);
+      if (!mapState.initialDraftBbox) {
+        mapState.initialDraftBbox = { ...mapState.draftBbox };
       }
-      mapState.bboxRect = window.L.rectangle(bounds, {
-        color: '#0284c7',
-        weight: 2,
-        dashArray: '6 4',
-        fillOpacity: 0.06
-      }).addTo(mapState.map);
+      mapState.scaleMultiplier = 1.0;
+      mapState.rotationDeg = 0.0;
+      updatePlacementUIState();
+      renderPlacementLayers(false);
+    }
+
+    if (mapState.map && typeof window.L !== 'undefined') {
+      const target = mapState.draftBbox || bb;
+      const bounds = window.L.latLngBounds([target.south, target.west], [target.north, target.east]);
+      mapState.map.flyToBounds(bounds, { padding: [28, 28], maxZoom: 16 });
     }
   }
 
@@ -261,6 +635,16 @@
     const opacityVal = document.getElementById('mapTileOpacityVal');
     const basemapSelect = document.getElementById('mapBasemapSelect');
     const hideBtn = document.getElementById('mapToggleHideBtn');
+
+    // Phase 3 placement controls
+    const fitHereBtn = document.getElementById('mapFitHereBtn');
+    const drawBoxBtn = document.getElementById('mapDrawBoxBtn');
+    const scaleSlider = document.getElementById('mapScaleSlider');
+    const scaleVal = document.getElementById('mapScaleVal');
+    const rotSlider = document.getElementById('mapRotationSlider');
+    const rotVal = document.getElementById('mapRotationVal');
+    const resetBtn = document.getElementById('mapPlacementResetBtn');
+    const saveBtn = document.getElementById('mapSavePlacementBtn');
 
     if (searchBtn) searchBtn.addEventListener('click', runAreaSearch);
     if (searchInput) {
@@ -305,6 +689,72 @@
       });
     }
 
+    if (fitHereBtn) {
+      fitHereBtn.addEventListener('click', () => {
+        if (!mapState.map || mapState.mode === 'wgs84_direct') return;
+        const b = mapState.map.getBounds();
+        mapState.draftBbox = shrinkGeocodeBbox({
+          south: b.getSouth(),
+          north: b.getNorth(),
+          west: b.getWest(),
+          east: b.getEast()
+        });
+        if (!mapState.initialDraftBbox) mapState.initialDraftBbox = { ...mapState.draftBbox };
+        mapState.scaleMultiplier = 1.0;
+        mapState.rotationDeg = 0.0;
+        updatePlacementUIState();
+        renderPlacementLayers(false);
+        setStatus('Placed fit-to-area box in current view. Drag handles or adjust sliders, then Save Placement.', 'info');
+      });
+    }
+
+    if (drawBoxBtn) {
+      drawBoxBtn.addEventListener('click', () => {
+        if (mapState.mode === 'wgs84_direct') return;
+        mapState.drawMode = !mapState.drawMode;
+        mapState.drawFirstCorner = null;
+        drawBoxBtn.textContent = mapState.drawMode ? '❌ Cancel Draw' : '✏️ Draw Box';
+        setStatus(mapState.drawMode ? 'Click first corner of placement rectangle on the map.' : '', 'info');
+      });
+    }
+
+    if (scaleSlider) {
+      scaleSlider.addEventListener('input', () => {
+        const pct = parseInt(scaleSlider.value, 10);
+        mapState.scaleMultiplier = isNaN(pct) ? 1.0 : pct / 100.0;
+        if (scaleVal) scaleVal.textContent = `${mapState.scaleMultiplier.toFixed(2)}x`;
+        updatePlacementOverlayGeometryOnly();
+      });
+    }
+
+    if (rotSlider) {
+      rotSlider.addEventListener('input', () => {
+        const deg = parseInt(rotSlider.value, 10);
+        mapState.rotationDeg = isNaN(deg) ? 0.0 : deg;
+        if (rotVal) rotVal.textContent = `${Math.round(mapState.rotationDeg)}°`;
+        updatePlacementOverlayGeometryOnly();
+      });
+    }
+
+    if (resetBtn) {
+      resetBtn.addEventListener('click', () => {
+        mapState.scaleMultiplier = 1.0;
+        mapState.rotationDeg = 0.0;
+        if (mapState.placement?.saved && mapState.placement.bbox) {
+          mapState.draftBbox = { ...mapState.placement.bbox };
+          mapState.scaleMultiplier = Number(mapState.placement.transform?.scale_multiplier || 1.0);
+          mapState.rotationDeg = Number(mapState.placement.transform?.rotation_deg || 0.0);
+        } else if (mapState.initialDraftBbox) {
+          mapState.draftBbox = { ...mapState.initialDraftBbox };
+        }
+        updatePlacementUIState();
+        renderPlacementLayers(true);
+        setStatus('Placement reset.', 'info');
+      });
+    }
+
+    if (saveBtn) saveBtn.addEventListener('click', saveCurrentPlacement);
+
     window.addEventListener('online', () => setOfflineTileWarning(false));
     window.addEventListener('offline', () => setOfflineTileWarning(true, '⚠️ Map tiles need internet'));
   }
@@ -321,6 +771,7 @@
           setTimeout(() => {
             if (mapState.map) mapState.map.invalidateSize();
           }, 80);
+          loadPlacementState(false);
         }
       }
     };
@@ -345,16 +796,21 @@
             <div>
               <h3 style="margin:0;">🌍 Real-World Map View</h3>
               <p class="text-xs text-muted" style="margin:3px 0 0 0;">
-                Search any municipal area, switch basemaps, adjust map opacity, or hide tiles for schematic contrast.
+                Place the active pipeline network onto any area, fine-tune scale & rotation, or switch basemaps.
               </p>
             </div>
             <div class="aquapilot-map-badges">
               <span id="mapTileOfflineBadge" class="badge badge-warning hidden">⚠️ Map tiles need internet</span>
-              <span class="badge badge-outline">Approximate overlay</span>
+              <span id="mapPlacementInfoBadge" class="badge badge-outline">Loading network...</span>
             </div>
           </div>
 
-          <!-- Controls & Area Search Bar -->
+          <!-- Approximate Placement Legal / Engineering Disclaimer -->
+          <div id="mapApproxDisclaimer" class="aquapilot-map-disclaimer">
+            <span>⚠️ <strong>${APPROX_DISCLAIMER}</strong></span>
+          </div>
+
+          <!-- Area Search & Map Transparency Bar -->
           <div class="aquapilot-map-toolbar">
             <div class="aquapilot-map-search-group">
               <input type="text" id="mapSearchInput" class="input-text" placeholder="Search area, ward, or city (e.g. Indiranagar, Bengaluru)">
@@ -369,10 +825,32 @@
               </select>
 
               <label class="text-xs font-bold" for="mapTileOpacity">Map Opacity: <span id="mapTileOpacityVal">${defaultPct}%</span></label>
-              <input type="range" id="mapTileOpacity" min="0" max="100" value="${defaultPct}" style="width:110px;">
+              <input type="range" id="mapTileOpacity" min="0" max="100" value="${defaultPct}" style="width:100px;">
 
               <button type="button" id="mapToggleHideBtn" class="btn btn-outline btn-sm">🙈 Hide map</button>
             </div>
+          </div>
+
+          <!-- Phase 3: Placement Fine-Tune & Save Toolbar -->
+          <div class="aquapilot-placement-bar">
+            <div id="mapPlacementEditControls" class="aquapilot-placement-controls">
+              <button type="button" id="mapFitHereBtn" class="btn btn-outline btn-sm">📐 Fit Here</button>
+              <button type="button" id="mapDrawBoxBtn" class="btn btn-outline btn-sm">✏️ Draw Box</button>
+
+              <label class="aquapilot-slider-pair" for="mapScaleSlider">
+                Scale: <span id="mapScaleVal">1.00x</span>
+                <input type="range" id="mapScaleSlider" min="25" max="300" value="100" style="width:85px;">
+              </label>
+
+              <label class="aquapilot-slider-pair" for="mapRotationSlider">
+                Rotate: <span id="mapRotationVal">0°</span>
+                <input type="range" id="mapRotationSlider" min="-180" max="180" value="0" style="width:85px;">
+              </label>
+
+              <button type="button" id="mapPlacementResetBtn" class="btn btn-outline btn-sm">↺ Reset</button>
+              <button type="button" id="mapSavePlacementBtn" class="btn btn-primary btn-sm">💾 Save Placement</button>
+            </div>
+            <span id="mapPlacementReadOnlyNote" class="text-xs text-muted hidden"></span>
           </div>
 
           <div id="mapSearchResults" class="aquapilot-map-results hidden"></div>

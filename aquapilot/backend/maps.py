@@ -3,10 +3,13 @@
 # Reads network/incident state from existing modules without modifying existing tables.
 # Never exposes GEMINI_API_KEY or TILE_API_KEY to the browser or logs.
 
+import json
+import math
 import os
 import time
 import threading
-from typing import Optional, Dict, Any, List
+from datetime import datetime, timezone
+from typing import Optional, Dict, Any, List, Tuple
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from dotenv import load_dotenv
@@ -127,6 +130,7 @@ def get_map_config(user: dict = Depends(_current_user)):
     ensure_map_table()
     basemaps = _get_tile_templates()
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    role = user.get("role", "Viewer")
     return {
         "enabled": True,
         "tile_url": basemaps["streets"]["url"],
@@ -134,7 +138,9 @@ def get_map_config(user: dict = Depends(_current_user)):
         "basemaps": basemaps,
         "default_tile_opacity": 0.60,
         "gemini_available": bool(gemini_key),
-        "epsg_available": _has_pyproj()
+        "epsg_available": _has_pyproj(),
+        "user_role": role,
+        "can_edit": role in ("Admin", "Operator")
     }
 
 
@@ -262,18 +268,411 @@ def geocode_area(q: str = "", user: dict = Depends(_current_user)):
     return payload
 
 
+APPROXIMATE_DISCLAIMER = "Approximate placement. Verify against a GIS survey before field use"
+_M_PER_DEG_LAT = 111320.0
+
+
+def _meters_per_deg_lon(lat: float) -> float:
+    """Local metric meters-per-degree longitude using cos(latitude), clamped away from poles."""
+    clamped = max(-85.0, min(85.0, float(lat)))
+    return _M_PER_DEG_LAT * max(0.05, math.cos(math.radians(clamped)))
+
+
+def _get_active_network_context():
+    """Fetches active engine context and DB metadata read-only."""
+    from . import engine
+    ctx = engine.get_active_context()
+    net = store.get_network(ctx.network_id) or store.get_active_network() or {}
+    version = int(net.get("version") or 1)
+    area_name = str(net.get("area_name") or "").strip()
+    return ctx, net, version, area_name
+
+
+def _extract_raw_bounds(wn) -> Dict[str, Any]:
+    """Computes raw schematic bounding box across all network node coordinates & vertices."""
+    xs: List[float] = []
+    ys: List[float] = []
+    for _, node in wn.nodes():
+        coords = getattr(node, "coordinates", None)
+        if not coords or len(coords) < 2:
+            continue
+        x, y = float(coords[0]), float(coords[1])
+        if math.isfinite(x) and math.isfinite(y):
+            xs.append(x)
+            ys.append(y)
+
+    for _, link in wn.links():
+        for vx, vy in (getattr(link, "vertices", None) or []):
+            fx, fy = float(vx), float(vy)
+            if math.isfinite(fx) and math.isfinite(fy):
+                xs.append(fx)
+                ys.append(fy)
+
+    if not xs or not ys:
+        return {
+            "min_x": 0.0, "max_x": 100.0, "min_y": 0.0, "max_y": 100.0,
+            "width": 100.0, "height": 100.0, "cx": 50.0, "cy": 50.0,
+            "mean_x": 50.0, "mean_y": 50.0, "count": 0
+        }
+
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    return {
+        "min_x": min_x,
+        "max_x": max_x,
+        "min_y": min_y,
+        "max_y": max_y,
+        "width": max(max_x - min_x, 1e-6),
+        "height": max(max_y - min_y, 1e-6),
+        "cx": (min_x + max_x) / 2.0,
+        "cy": (min_y + max_y) / 2.0,
+        "mean_x": sum(xs) / len(xs),
+        "mean_y": sum(ys) / len(ys),
+        "count": len(xs)
+    }
+
+
+def detect_wgs84_coordinates(raw_bounds: Dict[str, Any]) -> bool:
+    """
+    Auto-detects whether raw node coordinates already represent real-world WGS84 lon/lat.
+    Rejects schematic grids like Net1/Net2/Net3 whose numeric extents (e.g. 0..90) exceed city/regional spread.
+    """
+    if (raw_bounds.get("count") or 0) < 2:
+        return False
+    min_x = float(raw_bounds["min_x"])
+    max_x = float(raw_bounds["max_x"])
+    min_y = float(raw_bounds["min_y"])
+    max_y = float(raw_bounds["max_y"])
+    if not (-180.0 <= min_x <= max_x <= 180.0 and -90.0 <= min_y <= max_y <= 90.0):
+        return False
+    dx = max_x - min_x
+    dy = max_y - min_y
+    if max(dx, dy) < 0.0002 or dx > 2.5 or dy > 2.5:
+        return False
+    # Guard against [0..1] unit-square schematics near (0,0)
+    if abs(raw_bounds["mean_x"]) <= 1.0 and abs(raw_bounds["mean_y"]) <= 1.0:
+        return False
+    return True
+
+
+def _validate_bbox(bbox: Any) -> Dict[str, float]:
+    """Validates a WGS84 bounding box dictionary with plain-language error messages."""
+    if not isinstance(bbox, dict):
+        raise HTTPException(status_code=400, detail="Bounding box (bbox) must be an object with south, north, west, east.")
+    keys = ("south", "north", "west", "east")
+    parsed: Dict[str, float] = {}
+    for k in keys:
+        if k not in bbox:
+            raise HTTPException(status_code=400, detail=f"Bounding box is missing '{k}'.")
+        try:
+            val = float(bbox[k])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"Bounding box '{k}' must be a valid number.")
+        if not math.isfinite(val):
+            raise HTTPException(status_code=400, detail=f"Bounding box '{k}' must be finite.")
+        parsed[k] = val
+
+    south, north, west, east = parsed["south"], parsed["north"], parsed["west"], parsed["east"]
+    if not (-85.0 <= south < north <= 85.0):
+        raise HTTPException(status_code=400, detail="Latitude range invalid: ensure -85 <= south < north <= 85.")
+    if not (-180.0 <= west < east <= 180.0):
+        raise HTTPException(status_code=400, detail="Longitude range invalid: ensure -180 <= west < east <= 180.")
+    if (north - south) < 0.0001 or (east - west) < 0.0001:
+        raise HTTPException(status_code=400, detail="Placement box is too small (minimum 0.0001 degrees).")
+    if (north - south) > 10.0 or (east - west) > 10.0:
+        raise HTTPException(status_code=400, detail="Placement box is too large (maximum 10 degrees per side).")
+    return parsed
+
+
+def _shrink_bbox_sensible(bbox: Dict[str, float]) -> Dict[str, float]:
+    """Shrinks a broad city geocoding bounding box into a municipal district-sized default rectangle."""
+    c_lat = (bbox["south"] + bbox["north"]) / 2.0
+    c_lon = (bbox["west"] + bbox["east"]) / 2.0
+    half_lat = max(0.004, min(0.06, (bbox["north"] - bbox["south"]) * 0.22))
+    half_lon = max(0.004, min(0.06, (bbox["east"] - bbox["west"]) * 0.22))
+    return {
+        "south": round(max(-85.0, c_lat - half_lat), 6),
+        "north": round(min(85.0, c_lat + half_lat), 6),
+        "west": round(max(-180.0, c_lon - half_lon), 6),
+        "east": round(min(180.0, c_lon + half_lon), 6),
+    }
+
+
+def transform_xy_to_latlon(
+    x: float,
+    y: float,
+    mode: str,
+    transform: Dict[str, Any],
+    raw_bounds: Dict[str, Any]
+) -> Tuple[float, float]:
+    """
+    Uniformly maps a schematic (x, y) point into WGS84 (lat, lon) using local metric scaling.
+    Preserves aspect ratio using cos(latitude). Never distorts network geometry.
+    """
+    if mode == "wgs84_direct":
+        return float(y), float(x)
+
+    if mode == "fit_to_area":
+        bb = transform.get("bbox") or {}
+        south = float(bb.get("south", 12.95))
+        north = float(bb.get("north", 13.00))
+        west = float(bb.get("west", 77.57))
+        east = float(bb.get("east", 77.62))
+        c_lat = float(transform.get("center_lat", (south + north) / 2.0))
+        c_lon = float(transform.get("center_lon", (west + east) / 2.0))
+
+        m_per_lon = _meters_per_deg_lon(c_lat)
+        bbox_w_m = max(1.0, (east - west) * m_per_lon)
+        bbox_h_m = max(1.0, (north - south) * _M_PER_DEG_LAT)
+
+        raw_w = max(float(raw_bounds.get("width", 1.0)), 1e-6)
+        raw_h = max(float(raw_bounds.get("height", 1.0)), 1e-6)
+        raw_cx = float(raw_bounds.get("cx", 0.0))
+        raw_cy = float(raw_bounds.get("cy", 0.0))
+
+        scale_mult = float(transform.get("scale_multiplier", 1.0))
+        rot_rad = math.radians(float(transform.get("rotation_deg", 0.0)))
+        uniform_scale = scale_mult * min(bbox_w_m / raw_w, bbox_h_m / raw_h)
+
+        dx_raw = float(x) - raw_cx
+        dy_raw = float(y) - raw_cy
+        cos_r = math.cos(rot_rad)
+        sin_r = math.sin(rot_rad)
+
+        east_m = uniform_scale * (dx_raw * cos_r - dy_raw * sin_r)
+        north_m = uniform_scale * (dx_raw * sin_r + dy_raw * cos_r)
+
+        lat = max(-85.0, min(85.0, c_lat + north_m / _M_PER_DEG_LAT))
+        lon = max(-180.0, min(180.0, c_lon + east_m / m_per_lon))
+        return lat, lon
+
+    # Fallback safe default
+    return float(y), float(x)
+
+
+def _compute_placed_bbox(wn, mode: str, transform: Dict[str, Any], raw_bounds: Dict[str, Any]) -> Dict[str, float]:
+    """Computes actual placed WGS84 bounding box across transformed network coordinates."""
+    lats: List[float] = []
+    lons: List[float] = []
+    for _, node in wn.nodes():
+        coords = getattr(node, "coordinates", None)
+        if not coords or len(coords) < 2:
+            continue
+        lat, lon = transform_xy_to_latlon(float(coords[0]), float(coords[1]), mode, transform, raw_bounds)
+        lats.append(lat)
+        lons.append(lon)
+    if not lats or not lons:
+        return dict(transform.get("bbox") or {"south": 12.95, "north": 13.00, "west": 77.57, "east": 77.62})
+    return {
+        "south": round(min(lats), 6),
+        "north": round(max(lats), 6),
+        "west": round(min(lons), 6),
+        "east": round(max(lons), 6),
+    }
+
+
+def _load_saved_placement(network_id: str, network_version: int) -> Optional[Dict[str, Any]]:
+    """Reads a saved placement from map_placements if present."""
+    ensure_map_table()
+    conn = store.get_db()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT network_id, network_version, mode, transform, bbox, area_name, created_by, created_at "
+        "FROM map_placements WHERE network_id = ? AND network_version = ?",
+        (network_id, network_version)
+    )
+    row = cur.fetchone()
+    conn.close()
+    if not row:
+        return None
+    item = dict(row)
+    try:
+        item["transform"] = json.loads(item["transform"]) if isinstance(item["transform"], str) else item["transform"]
+    except Exception:
+        item["transform"] = {}
+    try:
+        item["bbox"] = json.loads(item["bbox"]) if item.get("bbox") and isinstance(item["bbox"], str) else item.get("bbox")
+    except Exception:
+        item["bbox"] = None
+    return item
+
+
 @router.get("/placement")
 def get_map_placement(user: dict = Depends(_current_user)):
+    """Returns saved placement for active network+version, or auto-detected default mode."""
     _require_map_enabled()
     ensure_map_table()
-    return {"status": "skeleton", "placement": None}
+    ctx, net, version, net_area = _get_active_network_context()
+    raw_bounds = _extract_raw_bounds(ctx.wn)
+    wgs84 = detect_wgs84_coordinates(raw_bounds)
+    saved = _load_saved_placement(ctx.network_id, version)
+
+    if saved:
+        mode = saved["mode"]
+        is_approx = mode != "wgs84_direct"
+        return {
+            "saved": True,
+            "network_id": ctx.network_id,
+            "network_name": net.get("name", ctx.network_id),
+            "network_version": version,
+            "area_name": saved.get("area_name") or net_area,
+            "mode": mode,
+            "detected_wgs84": wgs84,
+            "transform": saved["transform"],
+            "bbox": saved["bbox"],
+            "raw_bounds": raw_bounds,
+            "is_approximate": is_approx,
+            "disclaimer": APPROXIMATE_DISCLAIMER if is_approx else "Native WGS84 coordinates detected",
+            "created_by": saved.get("created_by"),
+            "created_at": saved.get("created_at")
+        }
+
+    if wgs84:
+        mode = "wgs84_direct"
+        bbox = {
+            "south": round(raw_bounds["min_y"], 6),
+            "north": round(raw_bounds["max_y"], 6),
+            "west": round(raw_bounds["min_x"], 6),
+            "east": round(raw_bounds["max_x"], 6),
+        }
+        return {
+            "saved": False,
+            "network_id": ctx.network_id,
+            "network_name": net.get("name", ctx.network_id),
+            "network_version": version,
+            "area_name": net_area,
+            "mode": mode,
+            "detected_wgs84": True,
+            "transform": {"type": "wgs84_direct", "scale_multiplier": 1.0, "rotation_deg": 0.0},
+            "bbox": bbox,
+            "raw_bounds": raw_bounds,
+            "is_approximate": False,
+            "disclaimer": "Native WGS84 coordinates detected"
+        }
+
+    return {
+        "saved": False,
+        "network_id": ctx.network_id,
+        "network_name": net.get("name", ctx.network_id),
+        "network_version": version,
+        "area_name": net_area,
+        "mode": "fit_to_area",
+        "detected_wgs84": False,
+        "transform": None,
+        "bbox": None,
+        "raw_bounds": raw_bounds,
+        "is_approximate": True,
+        "disclaimer": APPROXIMATE_DISCLAIMER
+    }
 
 
 @router.put("/placement")
 def save_map_placement(payload: dict, user: dict = Depends(_require_placement_editor)):
+    """Saves validated map placement for the active network + version (Admin/Operator only)."""
     _require_map_enabled()
     ensure_map_table()
-    return {"status": "skeleton", "saved": False}
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Placement payload must be a JSON object.")
+
+    mode = str(payload.get("mode") or "fit_to_area").strip()
+    if mode not in ("wgs84_direct", "fit_to_area", "two_point_anchor", "epsg"):
+        raise HTTPException(status_code=400, detail=f"Unsupported placement mode '{mode}'.")
+
+    ctx, net, version, net_area = _get_active_network_context()
+    raw_bounds = _extract_raw_bounds(ctx.wn)
+    area_name = str(payload.get("area_name") or net_area or "").strip()[:200]
+
+    if mode == "wgs84_direct":
+        if not detect_wgs84_coordinates(raw_bounds):
+            raise HTTPException(
+                status_code=400,
+                detail="Active network coordinates do not appear to be valid WGS84 lat/long."
+            )
+        transform = {"type": "wgs84_direct", "scale_multiplier": 1.0, "rotation_deg": 0.0}
+        placed_bbox = _compute_placed_bbox(ctx.wn, mode, transform, raw_bounds)
+    else:
+        tr_in = payload.get("transform") or {}
+        raw_bb = payload.get("bbox") or tr_in.get("bbox")
+        valid_bb = _validate_bbox(raw_bb)
+
+        try:
+            scale_mult = float(tr_in.get("scale_multiplier", 1.0))
+            rot_deg = float(tr_in.get("rotation_deg", 0.0))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Scale multiplier and rotation must be numeric values.")
+
+        if not (math.isfinite(scale_mult) and 0.1 <= scale_mult <= 10.0):
+            raise HTTPException(status_code=400, detail="Scale multiplier must be between 0.1 and 10.0.")
+        if not (math.isfinite(rot_deg) and -180.0 <= rot_deg <= 180.0):
+            raise HTTPException(status_code=400, detail="Rotation angle must be between -180 and 180 degrees.")
+
+        c_lat = (valid_bb["south"] + valid_bb["north"]) / 2.0
+        c_lon = (valid_bb["west"] + valid_bb["east"]) / 2.0
+        transform = {
+            "type": mode,
+            "bbox": valid_bb,
+            "center_lat": round(c_lat, 6),
+            "center_lon": round(c_lon, 6),
+            "scale_multiplier": round(scale_mult, 4),
+            "rotation_deg": round(rot_deg, 2),
+            "raw_bounds": {
+                "min_x": raw_bounds["min_x"],
+                "max_x": raw_bounds["max_x"],
+                "min_y": raw_bounds["min_y"],
+                "max_y": raw_bounds["max_y"],
+                "width": raw_bounds["width"],
+                "height": raw_bounds["height"],
+                "cx": raw_bounds["cx"],
+                "cy": raw_bounds["cy"]
+            }
+        }
+        placed_bbox = valid_bb
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    created_by = str(user.get("username") or user.get("role") or "operator")
+
+    with store._db_write_lock:
+        conn = store.get_db()
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO map_placements (
+                network_id, network_version, mode, transform, bbox, area_name, created_by, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(network_id, network_version) DO UPDATE SET
+                mode = excluded.mode,
+                transform = excluded.transform,
+                bbox = excluded.bbox,
+                area_name = excluded.area_name,
+                created_by = excluded.created_by,
+                created_at = excluded.created_at
+        """, (
+            ctx.network_id,
+            version,
+            mode,
+            json.dumps(transform),
+            json.dumps(placed_bbox),
+            area_name,
+            created_by,
+            now_iso
+        ))
+        conn.commit()
+        conn.close()
+
+    is_approx = mode != "wgs84_direct"
+    return {
+        "saved": True,
+        "network_id": ctx.network_id,
+        "network_version": version,
+        "area_name": area_name,
+        "mode": mode,
+        "transform": transform,
+        "bbox": placed_bbox,
+        "is_approximate": is_approx,
+        "disclaimer": APPROXIMATE_DISCLAIMER if is_approx else "Native WGS84 coordinates detected",
+        "created_by": created_by,
+        "created_at": now_iso
+    }
 
 
 @router.get("/layers")
