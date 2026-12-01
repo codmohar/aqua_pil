@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<!--
+  AquaPilot V2.2 — Unified Staff Login Portal
+  WHAT IT DOES: Provides a single responsive login interface (360px mobile to desktop)
+  with role selection tiles, server-enforced role authentication, 5-attempt client lockout,
+  show/hide password, and role-based redirection to /console or /engineer.
+  WHAT IT DOES NOT DO: Does not grant roles directly from client tiles (role is enforced by server).
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Staff Login — AquaPilot Municipal Water Authority</title>
+  <link rel="icon" type="image/png" href="/static/icon-192.png">
+  <link rel="stylesheet" href="/static/style.css">
+  <style>
+    :root {
+      --primary: #0284c7;
+      --primary-hover: #0369a1;
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-border: #334155;
+      --text: #f8fafc;
+      --text-muted: #94a3b8;
+      --danger: #ef4444;
+      --success: #10b981;
+      --warning: #f59e0b;
+    }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    body {
+      background: radial-gradient(circle at top, #1e293b 0%, #0f172a 100%);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1rem;
+    }
+    .login-container {
+      width: 100%;
+      max-width: 480px;
+      background: var(--surface);
+      border: 1px solid var(--surface-border);
+      border-radius: 16px;
+      padding: 2rem 1.75rem;
+      box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.5), 0 8px 10px -6px rgba(0, 0, 0, 0.5);
+    }
+    .brand-header {
+      text-align: center;
+      margin-bottom: 1.75rem;
+    }
+    .brand-header .emblem {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 52px;
+      height: 52px;
+      background: rgba(2, 132, 199, 0.15);
+      border: 1px solid var(--primary);
+      border-radius: 12px;
+      color: var(--primary);
+      margin-bottom: 0.75rem;
+    }
+    .brand-header h1 {
+      font-size: 1.35rem;
+      font-weight: 700;
+      color: var(--text);
+      letter-spacing: -0.02em;
+    }
+    .brand-header p {
+      font-size: 0.85rem;
+      color: var(--text-muted);
+      margin-top: 0.25rem;
+    }
+    .role-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 0.75rem;
+      margin-bottom: 1.5rem;
+    }
+    .role-tile {
+      background: #0f172a;
+      border: 2px solid var(--surface-border);
+      border-radius: 10px;
+      padding: 0.75rem;
+      text-align: left;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      position: relative;
+    }
+    .role-tile:hover {
+      border-color: #475569;
+      background: #131d33;
+    }
+    .role-tile.selected {
+      border-color: var(--primary);
+      background: rgba(2, 132, 199, 0.1);
+    }
+    .role-tile.selected::after {
+      content: "✓";
+      position: absolute;
+      top: 8px;
+      right: 10px;
+      font-size: 0.75rem;
+      color: var(--primary);
+      font-weight: bold;
+    }
+    .role-title {
+      font-size: 0.9rem;
+      font-weight: 600;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+    }
+    .role-desc {
+      font-size: 0.72rem;
+      color: var(--text-muted);
+      margin-top: 0.2rem;
+      line-height: 1.2;
+    }
+    .form-group {
+      margin-bottom: 1.1rem;
+    }
+    .form-group label {
+      display: block;
+      font-size: 0.82rem;
+      font-weight: 500;
+      color: var(--text-muted);
+      margin-bottom: 0.35rem;
+    }
+    .input-wrapper {
+      position: relative;
+    }
+    .form-control {
+      width: 100%;
+      background: #0f172a;
+      border: 1px solid var(--surface-border);
+      border-radius: 8px;
+      padding: 0.7rem 0.85rem;
+      color: var(--text);
+      font-size: 0.92rem;
+      transition: border-color 0.2s;
+    }
+    .form-control:focus {
+      outline: none;
+      border-color: var(--primary);
+    }
+    .toggle-pwd {
+      position: absolute;
+      right: 10px;
+      top: 50%;
+      transform: translateY(-50%);
+      background: none;
+      border: none;
+      color: var(--text-muted);
+      font-size: 0.8rem;
+      cursor: pointer;
+      padding: 4px;
+    }
+    .toggle-pwd:hover {
+      color: var(--text);
+    }
+    .form-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      margin-bottom: 1.25rem;
+    }
+    .remember-me {
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+      cursor: pointer;
+    }
+    .btn-submit {
+      width: 100%;
+      background: var(--primary);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 0.75rem;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.2s;
+    }
+    .btn-submit:hover:not(:disabled) {
+      background: var(--primary-hover);
+    }
+    .btn-submit:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    .alert-banner {
+      padding: 0.75rem 1rem;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      margin-bottom: 1.2rem;
+      display: none;
+    }
+    .alert-banner.error {
+      display: block;
+      background: rgba(239, 68, 68, 0.15);
+      border: 1px solid var(--danger);
+      color: #fca5a5;
+    }
+    .alert-banner.warning {
+      display: block;
+      background: rgba(245, 158, 11, 0.15);
+      border: 1px solid var(--warning);
+      color: #fde68a;
+    }
+    .demo-section {
+      margin-top: 1.5rem;
+      padding-top: 1.25rem;
+      border-top: 1px solid var(--surface-border);
+      text-align: center;
+    }
+    .demo-title {
+      font-size: 0.75rem;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-bottom: 0.6rem;
+    }
+    .demo-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      justify-content: center;
+    }
+    .demo-btn {
+      background: #0f172a;
+      border: 1px solid var(--surface-border);
+      color: var(--text-muted);
+      padding: 0.35rem 0.65rem;
+      border-radius: 6px;
+      font-size: 0.75rem;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    .demo-btn:hover {
+      border-color: var(--primary);
+      color: var(--primary);
+    }
+    .back-home {
+      display: block;
+      text-align: center;
+      margin-top: 1.25rem;
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      text-decoration: none;
+    }
+    .back-home:hover {
+      color: var(--primary);
+    }
+    @media (max-width: 400px) {
+      .login-container {
+        padding: 1.25rem 1rem;
+      }
+      .role-grid {
+        grid-template-columns: 1fr;
+        gap: 0.5rem;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="login-container">
+    <div class="brand-header">
+      <div class="emblem">
+        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"></path>
+        </svg>
+      </div>
+      <h1>AquaPilot Portal</h1>
+      <p>Municipal Water Authority — Secure Staff Access</p>
+    </div>
+
+    <!-- Alert Banner -->
+    <div id="alertBox" class="alert-banner"></div>
+
+    <div class="role-grid">
+      <div class="role-tile selected" data-role="Operator" onclick="selectRole('Operator')">
+        <div class="role-title">⚙️ Operator</div>
+        <div class="role-desc">Grid monitoring, burst trigger, valves</div>
+      </div>
+      <div class="role-tile" data-role="Engineer" onclick="selectRole('Engineer')">
+        <div class="role-title">📱 Engineer</div>
+        <div class="role-desc">PWA mobile field repair & alerts</div>
+      </div>
+      <div class="role-tile" data-role="Admin" onclick="selectRole('Admin')">
+        <div class="role-title">🛡️ Admin</div>
+        <div class="role-desc">Network upload, users, settings</div>
+      </div>
+      <div class="role-tile" data-role="Viewer" onclick="selectRole('Viewer')">
+        <div class="role-title">👁️ Viewer</div>
+        <div class="role-desc">Strictly read-only public / council view</div>
+      </div>
+    </div>
+
+    <form id="loginForm" onsubmit="handleLogin(event)">
+      <div class="form-group">
+        <label for="usernameInput" id="usernameLabel">Operator Username</label>
+        <div class="input-wrapper">
+          <input type="text" id="usernameInput" class="form-control" required placeholder="e.g. operator1" autocomplete="username">
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="passwordInput">Password</label>
+        <div class="input-wrapper">
+          <input type="password" id="passwordInput" class="form-control" required placeholder="••••••••" autocomplete="current-password">
+          <button type="button" class="toggle-pwd" onclick="togglePasswordVisibility()">Show</button>
+        </div>
+      </div>
+
+      <div class="form-row">
+        <label class="remember-me">
+          <input type="checkbox" id="rememberMe"> Remember me
+        </label>
+        <span id="lockoutTimer" style="display:none; color: var(--danger); font-weight: 600;"></span>
+      </div>
+
+      <button type="submit" id="submitBtn" class="btn-submit">Sign In to Dashboard</button>
+    </form>
+
+    <!-- Demo Autofill Helper (Controlled by DEMO_MODE) -->
+    <div id="demoSection" class="demo-section" style="display: none;">
+      <div class="demo-title">Quick Demo Login</div>
+      <div class="demo-chips">
+        <button type="button" class="demo-btn" onclick="fillDemo('operator1', 'operator123', 'Operator')">Operator 1</button>
+        <button type="button" class="demo-btn" onclick="fillDemo('engineer1', 'engineer123', 'Engineer')">Engineer 1</button>
+        <button type="button" class="demo-btn" onclick="fillDemo('admin1', 'admin123', 'Admin')">Admin 1</button>
+        <button type="button" class="demo-btn" onclick="fillDemo('viewer1', 'viewer123', 'Viewer')">Viewer 1</button>
+      </div>
+    </div>
+
+    <a href="/" class="back-home">← Back to Public Website</a>
+  </div>
+
+  <script>
+    let selectedRole = "Operator";
+    const LOCKOUT_KEY = "aquapilot_login_lockout";
+    const ATTEMPTS_KEY = "aquapilot_failed_attempts";
+    const MAX_ATTEMPTS = 5;
+    const LOCKOUT_DURATION_MS = 5 * 60 * 1000; // 5 minutes
+
+    function selectRole(role) {
+      selectedRole = role;
+      document.querySelectorAll(".role-tile").forEach(tile => {
+        if (tile.dataset.role === role) {
+          tile.classList.add("selected");
+        } else {
+          tile.classList.remove("selected");
+        }
+      });
+      document.getElementById("usernameLabel").innerText = `${role} Username`;
+      const uInput = document.getElementById("usernameInput");
+      uInput.focus();
+    }
+
+    function togglePasswordVisibility() {
+      const pInput = document.getElementById("passwordInput");
+      const btn = event.target;
+      if (pInput.type === "password") {
+        pInput.type = "text";
+        btn.innerText = "Hide";
+      } else {
+        pInput.type = "password";
+        btn.innerText = "Show";
+      }
+    }
+
+    function fillDemo(username, password, role) {
+      selectRole(role);
+      document.getElementById("usernameInput").value = username;
+      document.getElementById("passwordInput").value = password;
+    }
+
+    function showAlert(msg, type = "error") {
+      const alertBox = document.getElementById("alertBox");
+      alertBox.className = `alert-banner ${type}`;
+      alertBox.innerText = msg;
+    }
+
+    function clearAlert() {
+      const alertBox = document.getElementById("alertBox");
+      alertBox.className = "alert-banner";
+      alertBox.innerText = "";
+    }
+
+    function checkLockout() {
+      const lockoutUntil = parseInt(localStorage.getItem(LOCKOUT_KEY) || "0", 10);
+      const now = Date.now();
+      if (lockoutUntil > now) {
+        const remainingSec = Math.ceil((lockoutUntil - now) / 1000);
+        const mins = Math.floor(remainingSec / 60);
+        const secs = remainingSec % 60;
+        showAlert(`Too many failed attempts. Locked for ${mins}m ${secs}s`, "warning");
+        document.getElementById("submitBtn").disabled = true;
+        document.getElementById("lockoutTimer").style.display = "inline";
+        document.getElementById("lockoutTimer").innerText = `Locked: ${mins}:${secs < 10 ? '0' : ''}${secs}`;
+        setTimeout(checkLockout, 1000);
+        return true;
+      } else {
+        localStorage.removeItem(LOCKOUT_KEY);
+        document.getElementById("submitBtn").disabled = false;
+        document.getElementById("lockoutTimer").style.display = "none";
+        return false;
+      }
+    }
+
+    async function handleLogin(e) {
+      e.preventDefault();
+      clearAlert();
+
+      if (checkLockout()) return;
+
+      const username = document.getElementById("usernameInput").value.trim();
+      const password = document.getElementById("passwordInput").value;
+      const rememberMe = document.getElementById("rememberMe").checked;
+      const submitBtn = document.getElementById("submitBtn");
+
+      submitBtn.disabled = true;
+      submitBtn.innerText = "Signing in...";
+
+      try {
+        const res = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            username: username,
+            password: password,
+            selected_role: selectedRole
+          })
+        });
+
+        const data = await res.json();
+
+        if (!res.ok) {
+          // Increment failed attempts
+          let attempts = parseInt(localStorage.getItem(ATTEMPTS_KEY) || "0", 10) + 1;
+          localStorage.setItem(ATTEMPTS_KEY, attempts.toString());
+
+          if (attempts >= MAX_ATTEMPTS) {
+            localStorage.setItem(LOCKOUT_KEY, (Date.now() + LOCKOUT_DURATION_MS).toString());
+            localStorage.removeItem(ATTEMPTS_KEY);
+            checkLockout();
+          } else {
+            showAlert(data.detail || "Wrong username or password", "error");
+          }
+          submitBtn.disabled = false;
+          submitBtn.innerText = "Sign In to Dashboard";
+          return;
+        }
+
+        // Login success: reset attempts
+        localStorage.removeItem(ATTEMPTS_KEY);
+        localStorage.removeItem(LOCKOUT_KEY);
+
+        const storage = rememberMe ? localStorage : sessionStorage;
+        storage.setItem("aquapilot_token", data.token);
+        storage.setItem("aquapilot_user", JSON.stringify(data.user));
+
+        // Requirement 1.4: Redirect by role
+        const role = data.user.role;
+        if (role === "Engineer") {
+          window.location.href = "/engineer";
+        } else {
+          window.location.href = "/console";
+        }
+
+      } catch (err) {
+        showAlert("Server connection failed. Please ensure AquaPilot backend is running.", "error");
+        submitBtn.disabled = false;
+        submitBtn.innerText = "Sign In to Dashboard";
+      }
+    }
+
+    // Initialize Page
+    document.addEventListener("DOMContentLoaded", async () => {
+      // Check query params for role pre-selection or session messages
+      const urlParams = new URLSearchParams(window.location.search);
+      const roleParam = urlParams.get("role");
+      if (roleParam && ["Admin", "Operator", "Engineer", "Viewer"].includes(roleParam)) {
+        selectRole(roleParam);
+      }
+      const msgParam = urlParams.get("msg");
+      if (msgParam === "session_ended") {
+        showAlert("Session ended, please sign in again.", "warning");
+      } else if (msgParam === "unauthorized_role") {
+        showAlert("Access forbidden: your account does not have permission to view that page.", "error");
+      }
+
+      checkLockout();
+
+      // Check DEMO_MODE setting
+      try {
+        const confRes = await fetch("/api/auth/config");
+        if (confRes.ok) {
+          const conf = await confRes.json();
+          if (conf.demo_mode) {
+            document.getElementById("demoSection").style.display = "block";
+          }
+        }
+      } catch (e) {
+        // Fallback demo visibility
+        document.getElementById("demoSection").style.display = "block";
+      }
+    });
+  </script>
+</body>
+</html>

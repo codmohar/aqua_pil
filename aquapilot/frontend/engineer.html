@@ -1,0 +1,1256 @@
+<!DOCTYPE html>
+<!--
+AquaPilot Mobile-First Field Engineer Progressive Web Application (PWA)
+Provides field response technicians with incoming siren alerts, 7-step repair stepper, and offline photo logging.
+Streams live GPS telemetry to central control and enables on-site physical damage confirmation.
+Does NOT compute hydraulic equations or evaluate network-wide valve combinations (handled by server).
+Does NOT authorize final incident closure (strictly requires post-repair hydraulic verification and operator sign-off).
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>AquaPilot — Engineer Field Response</title>
+  <link rel="manifest" href="/static/manifest.json">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="stylesheet" href="/static/style.css">
+  <style>
+    /* Mobile-First PWA Specific Styles */
+    :root {
+      --eng-bg: #090d16;
+      --eng-card: #131b2e;
+      --eng-border: #1e293b;
+      --eng-accent: #0284c7;
+      --eng-danger: #ef4444;
+      --eng-success: #10b981;
+      --eng-text: #f1f5f9;
+      --eng-muted: #94a3b8;
+    }
+    body {
+      background-color: var(--eng-bg);
+      color: var(--eng-text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      margin: 0;
+      padding: 0 0 76px 0; /* Bottom nav buffer */
+      overflow-x: hidden;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .eng-header {
+      background: #0f172a;
+      border-bottom: 1px solid var(--eng-border);
+      padding: 12px 16px;
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .eng-brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 800;
+      font-size: 1.1rem;
+      color: #38bdf8;
+    }
+    .eng-status-pills {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .eng-pill {
+      font-size: 0.75rem;
+      padding: 4px 8px;
+      border-radius: 9999px;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      font-weight: 600;
+    }
+    .eng-pill.online { background: #064e3b; color: #34d399; }
+    .eng-pill.offline { background: #7f1d1d; color: #fca5a5; }
+    .eng-pill.gps-active { background: #1e3a8a; color: #93c5fd; }
+
+    /* Bottom Navigation Bar */
+    .eng-bottom-nav {
+      position: fixed;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      height: 64px;
+      background: #0b1120;
+      border-top: 1px solid var(--eng-border);
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      z-index: 100;
+    }
+    .eng-nav-btn {
+      background: none;
+      border: none;
+      color: var(--eng-muted);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      font-size: 0.7rem;
+      gap: 3px;
+      cursor: pointer;
+      min-height: 48px;
+    }
+    .eng-nav-btn.active {
+      color: #38bdf8;
+      font-weight: bold;
+    }
+    .eng-nav-icon { font-size: 1.3rem; }
+
+    /* Screen Panes */
+    .eng-screen { display: none; padding: 16px; }
+    .eng-screen.active { display: block; }
+
+    /* Job Siren Modal */
+    .siren-modal {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.88);
+      backdrop-filter: blur(8px);
+      z-index: 200;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      padding: 20px;
+      box-sizing: border-box;
+    }
+    .siren-box {
+      background: #1e1b4b;
+      border: 2px solid #ef4444;
+      border-radius: 16px;
+      padding: 24px;
+      width: 100%;
+      max-width: 420px;
+      text-align: center;
+      box-shadow: 0 0 35px rgba(239, 68, 68, 0.4);
+      animation: pulse-border 1.2s infinite alternate;
+    }
+    @keyframes pulse-border {
+      0% { box-shadow: 0 0 15px rgba(239, 68, 68, 0.4); }
+      100% { box-shadow: 0 0 40px rgba(239, 68, 68, 0.9); }
+    }
+    .siren-beacon {
+      font-size: 3.5rem;
+      animation: rotate-beacon 1s infinite linear;
+    }
+    @keyframes rotate-beacon {
+      0% { transform: scale(1); }
+      50% { transform: scale(1.15); }
+      100% { transform: scale(1); }
+    }
+
+    /* Stepper Styling */
+    .stepper {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin: 16px 0;
+    }
+    .step-item {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      background: var(--eng-card);
+      border: 1px solid var(--eng-border);
+      border-radius: 12px;
+      padding: 12px 16px;
+      transition: all 0.2s;
+    }
+    .step-item.current {
+      border-color: #38bdf8;
+      background: #082f49;
+    }
+    .step-item.completed {
+      border-color: #10b981;
+      opacity: 0.8;
+    }
+    .step-num {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      background: #1e293b;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: bold;
+      font-size: 0.8rem;
+    }
+    .step-item.current .step-num { background: #0284c7; color: white; }
+    .step-item.completed .step-num { background: #10b981; color: white; }
+    .step-content { flex: 1; }
+    .step-title { font-weight: 600; font-size: 0.95rem; }
+    .step-desc { font-size: 0.75rem; color: var(--eng-muted); margin-top: 2px; }
+
+    /* Action Buttons (Large Touch Target >= 48px) */
+    .btn-eng-touch {
+      min-height: 52px;
+      font-size: 1.05rem;
+      font-weight: 700;
+      width: 100%;
+      border-radius: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      cursor: pointer;
+      border: none;
+      box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.2);
+    }
+    .btn-eng-touch:active { transform: scale(0.98); }
+    .btn-accept { background: #10b981; color: white; }
+    .btn-decline { background: #334155; color: #cbd5e1; }
+    .btn-advance { background: #0284c7; color: white; }
+    .btn-danger-eng { background: #ef4444; color: white; }
+
+    /* Evidence photo preview */
+    .photo-preview-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .photo-thumb {
+      width: 100%;
+      height: 80px;
+      object-fit: cover;
+      border-radius: 8px;
+      border: 1px solid var(--eng-border);
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Top Mobile Header -->
+  <header class="eng-header">
+    <div class="eng-brand">
+      <span>💧</span> AquaPilot <small style="font-size:0.65rem; color:#94a3b8; font-weight:normal;">FIELD PWA</small>
+    </div>
+    <div class="eng-status-pills">
+      <span class="eng-pill online" id="engOnlinePill">🟢 Online</span>
+      <span class="eng-pill" id="engGpsPill" onclick="toggleGpsTracking()" style="background:#1e293b; color:#cbd5e1; cursor:pointer;" title="Tap to toggle live GPS location sharing">
+        📍 GPS: Off
+      </span>
+    </div>
+  </header>
+
+  <!-- Offline Synchronization Banner (Hidden when online) -->
+  <div id="engOfflineBanner" style="background:#b45309; color:#fef3c7; padding:8px 16px; font-size:0.8rem; text-align:center; display:none;">
+    ⚠️ Working Offline. Status updates and photos will auto-sync when network reconnects.
+  </div>
+
+  <!-- SCREEN 1: ACTIVE WORK ORDER & STEPPER -->
+  <main class="eng-screen active" id="screen-job">
+    <div id="noJobContainer" style="text-align:center; padding:40px 16px;">
+      <div style="font-size:3rem;">📋</div>
+      <h3 style="margin-top:12px;">No Active Work Orders</h3>
+      <p style="color:var(--eng-muted); font-size:0.85rem;">Standby for emergency rupture dispatches from Central Operations Desk.</p>
+      <button class="btn-eng-touch btn-advance mt-3" style="max-width:280px; margin:20px auto 0;" onclick="pollJobUpdates()">
+        🔄 Refresh Queue
+      </button>
+    </div>
+
+    <div id="activeJobContainer" style="display:none;">
+      <!-- Engineer Assigned Work Queue (Multi-Job Queue) -->
+      <div id="engAssignedQueueSection" style="display:none; margin-bottom:14px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+          <h4 style="margin:0; font-size:0.85rem; color:#38bdf8; text-transform:uppercase; letter-spacing:0.4px;" id="engQueueHeader">
+            📋 My Assigned Work Queue (0)
+          </h4>
+          <button class="btn btn-sm btn-outline" style="padding:3px 8px; font-size:0.72rem;" onclick="pollJobUpdates()">🔄 Sync</button>
+        </div>
+        <div id="engAssignedQueueList" style="display:flex; flex-direction:column; gap:8px;">
+          <!-- Dynamically populated -->
+        </div>
+      </div>
+
+      <!-- Active Job Overview Card -->
+      <div class="card" style="background:var(--eng-card); border-color:var(--eng-border);">
+        <div style="display:flex; justify-content:space-between; align-items:flex-start;">
+          <div>
+            <span class="badge badge-danger" id="jobPriorityBadge">STANDBY</span>
+            <h2 style="margin:8px 0 2px 0; font-size:1.3rem;" id="jobWorkOrderId">No Active Job</h2>
+            <div style="font-size:0.85rem; color:var(--eng-muted);">Target: <strong style="color:#38bdf8;" id="jobTargetPipe">Pending</strong> <span id="jobQueuePosBadge" style="font-size:0.72rem; color:#94a3b8; margin-left:4px;"></span></div>
+          </div>
+          <button class="btn btn-sm btn-outline" onclick="playEmergencySiren()" title="Play Alarm Tone">🔊 Test Siren</button>
+        </div>
+
+        <div style="background:#0f172a; padding:10px; border-radius:8px; margin-top:12px; font-size:0.8rem;">
+          <div><strong>Location:</strong> <span id="jobLocationNote">Awaiting assignment</span></div>
+          <div style="margin-top:4px;"><strong>Est. Water Loss:</strong> <span id="jobLeakRate" style="color:#f87171;">-- L/s</span></div>
+          <div style="margin-top:4px;"><strong>Hospital Line:</strong> <span id="jobHospSafe" style="color:#34d399;">Protected (Pressure >= 15m) ✅</span></div>
+        </div>
+      </div>
+
+      <!-- 7-Step Field Repair Stepper -->
+      <h3 style="margin:20px 0 8px 0; font-size:1rem; color:var(--eng-muted); text-transform:uppercase; letter-spacing:0.5px;">
+        Field Repair Stepper
+      </h3>
+      <div class="stepper" id="repairStepper">
+        <div class="step-item completed" data-step="1">
+          <div class="step-num">✓</div>
+          <div class="step-content">
+            <div class="step-title">1. Assigned</div>
+            <div class="step-desc">Dispatched by Control Room</div>
+          </div>
+        </div>
+
+        <div class="step-item current" data-step="2">
+          <div class="step-num">2</div>
+          <div class="step-content">
+            <div class="step-title">2. Accepted</div>
+            <div class="step-desc">Technician acknowledges emergency</div>
+          </div>
+        </div>
+
+        <div class="step-item" data-step="3">
+          <div class="step-num">3</div>
+          <div class="step-content">
+            <div class="step-title">3. En Route</div>
+            <div class="step-desc">Vehicle traveling to coordinates</div>
+          </div>
+        </div>
+
+        <div class="step-item" data-step="4">
+          <div class="step-num">4</div>
+          <div class="step-content">
+            <div class="step-title">4. On Site</div>
+            <div class="step-desc">Crew arrived at location</div>
+          </div>
+        </div>
+
+        <div class="step-item" data-step="5">
+          <div class="step-num">5</div>
+          <div class="step-content">
+            <div class="step-title">5. Inspecting (Damage Confirmation)</div>
+            <div class="step-desc">Honesty Rule: Suspected → Confirmed Damage</div>
+          </div>
+        </div>
+
+        <div class="step-item" data-step="6">
+          <div class="step-num">6</div>
+          <div class="step-content">
+            <div class="step-title">6. Repairing & Evidence</div>
+            <div class="step-desc">Physical pipe clamping/replacement + photo</div>
+          </div>
+        </div>
+
+        <div class="step-item" data-step="7">
+          <div class="step-num">7</div>
+          <div class="step-content">
+            <div class="step-title">7. Completed</div>
+            <div class="step-desc">Awaits hydraulic verification & sign-off</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Interactive Step Action Area -->
+      <div id="stepActionBox" class="card mt-3" style="background:#0f172a; border-color:#0284c7;">
+        <h4 style="margin:0 0 8px 0;" id="actionStepTitle">Action Required: Accept Job</h4>
+        <p style="font-size:0.8rem; color:var(--eng-muted); margin:0 0 14px 0;" id="actionStepInstructions">
+          Please confirm acceptance of this emergency repair order.
+        </p>
+
+        <!-- On-Site Pipe Confirmation Input (Visible in Step 4/5) -->
+        <div id="onSiteConfirmationGroup" style="display:none; margin-bottom:14px;">
+          <label style="font-size:0.8rem; font-weight:600; color:#38bdf8;">Physically Confirmed Rupture Pipe ID:</label>
+          <input type="text" id="confirmedPipeInput" class="input-text" style="background:#1e293b; color:white; border-color:#334155; margin-top:4px;" value="113">
+          <div style="font-size:0.7rem; color:var(--eng-muted); margin-top:2px;">
+            Honesty Rule: Changing this confirms the damage against sensor detection.
+          </div>
+        </div>
+
+        <!-- Camera / Evidence Photo Capture (Visible in Step 6) -->
+        <div id="evidencePhotoGroup" style="display:none; margin-bottom:14px;">
+          <label style="font-size:0.8rem; font-weight:600; color:#38bdf8;">Capture Field Repair Photo:</label>
+          <input type="file" id="cameraInput" accept="image/*" capture="environment" style="display:none;" onchange="handlePhotoCapture(event)">
+          <button class="btn-eng-touch btn-advance mt-1" style="background:#1e293b; border:1px dashed #38bdf8;" onclick="document.getElementById('cameraInput').click()">
+            📸 Take Photo Evidence
+          </button>
+          <div class="photo-preview-grid" id="photoPreviewContainer"></div>
+        </div>
+
+        <!-- Primary Stepper Advance Button -->
+        <button class="btn-eng-touch btn-advance" id="stepperAdvanceBtn" onclick="advanceRepairStep()">
+          ⏩ Advance to Next Step
+        </button>
+
+        <!-- Decline Job Button (Visible in Step 1: Assigned) -->
+        <button class="btn-eng-touch btn-decline mt-2" id="btnDeclineJob" style="background:#334155; color:#f87171; display:none;" onclick="handleDeclineJob()">
+          ❌ Decline Job (Return to Control Queue)
+        </button>
+
+        <!-- Needs Help Button (Visible in Step 5: Inspecting) -->
+        <button class="btn-eng-touch mt-2" id="btnNeedsHelp" style="background:#451a03; border:1px solid #f59e0b; color:#fbbf24; display:none;" onclick="handleRequestHelp()">
+          🆘 Request Help / Backup Team Needed
+        </button>
+
+        <div style="font-size:0.75rem; color:#94a3b8; text-align:center; margin-top:10px;" id="stepperNotice">
+          ⚠️ "Completed" records repair completion, but does NOT close the incident until hydraulic verification passes.
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- SCREEN 2: FIELD MAP (CLEAN SVG) -->
+  <section class="eng-screen" id="screen-map">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+      <h3 style="margin:0;">🗺️ Field Pipe Network</h3>
+      <button class="btn btn-sm btn-outline" onclick="centerMapOnJob()">📍 Focus Burst</button>
+    </div>
+    <div style="background:#0f172a; border-radius:12px; height:380px; overflow:hidden; position:relative; border:1px solid var(--eng-border);">
+      <svg id="engNetworkSvg" viewBox="0 0 1000 650" style="width:100%; height:100%; background:#0b1120;">
+        <g id="engViewportGroup">
+          <g id="engPipesGroup"></g>
+          <g id="engNodesGroup"></g>
+        </g>
+      </svg>
+    </div>
+    <div id="engMapDisclaimer" style="font-size:0.75rem; color:var(--eng-muted); margin-top:8px; text-align:center;">
+      Schematic topology view. Suspected rupture pipe highlighted in pulsing red.
+    </div>
+  </section>
+
+  <!-- SCREEN 3: WORK HISTORY -->
+  <section class="eng-screen" id="screen-history">
+    <h3 style="margin:0 0 12px 0;">📜 Completed Repair Docket</h3>
+    <div id="engHistoryList">
+      <!-- Populated dynamically -->
+    </div>
+  </section>
+
+  <!-- SCREEN 4: PROFILE & SETTINGS -->
+  <section class="eng-screen" id="screen-profile">
+    <div class="card" style="background:var(--eng-card); border-color:var(--eng-border);">
+      <h3 style="margin:0 0 12px 0;">👤 Technician Profile</h3>
+      <div style="font-size:0.9rem;"><strong>Name:</strong> <span id="engProfileName">Senior Mains Technician</span></div>
+      <div style="font-size:0.9rem; margin-top:6px;"><strong>Role:</strong> <span class="badge badge-info">Field Engineer</span></div>
+      <div style="font-size:0.9rem; margin-top:6px;"><strong>ID:</strong> engineer1</div>
+      <div style="font-size:0.9rem; margin-top:6px;"><strong>Active Network:</strong> <span id="engActiveNet">net3_valves</span></div>
+
+      <hr style="border-color:var(--eng-border); margin:16px 0;">
+
+      <h4 style="margin:0 0 8px 0;">🔔 Push Notification Subscription</h4>
+      <p style="font-size:0.8rem; color:var(--eng-muted); margin:0 0 12px 0;">
+        Subscribe this device to receive loud emergency vibration alerts for assigned breaks.
+      </p>
+      <button class="btn-eng-touch btn-advance" onclick="requestPushSubscription()">
+        🔔 Enable Push Notifications
+      </button>
+
+      <button class="btn-eng-touch btn-decline mt-3" onclick="logoutEngineer()">
+        🚪 Sign Out
+      </button>
+    </div>
+  </section>
+
+  <!-- INCOMING JOB SIREN MODAL (D1) -->
+  <div class="siren-modal hidden" id="sirenModal">
+    <div class="siren-box">
+      <div class="siren-beacon">🚨</div>
+      <h2 style="color:#f87171; margin:12px 0 4px 0; font-size:1.4rem;">CRITICAL RUPTURE ASSIGNED</h2>
+      <p style="color:#cbd5e1; font-size:0.85rem; margin:0 0 16px 0;">A high-pressure pipeline rupture requires urgent field isolation.</p>
+
+      <div style="background:#0f172a; padding:12px; border-radius:10px; text-align:left; font-size:0.85rem; margin-bottom:20px;">
+        <div><strong>Work Order:</strong> <span id="sirenWoId">WO-NEW</span></div>
+        <div style="margin-top:4px;"><strong>Target Pipe:</strong> <span id="sirenPipeId" style="color:#38bdf8; font-weight:bold;">Pipe 113</span></div>
+        <div style="margin-top:4px;"><strong>Priority:</strong> <span class="badge badge-danger">CRITICAL</span></div>
+        <div style="margin-top:4px;"><strong>Critical Risk:</strong> <span style="color:#fbbf24;">City Central Hospital Line</span></div>
+      </div>
+
+      <div style="display:flex; flex-direction:column; gap:10px;">
+        <button class="btn-eng-touch btn-accept" onclick="acceptIncomingJob()">
+          ✅ ACCEPT JOB (DISPATCH UNIT)
+        </button>
+        <button class="btn-eng-touch btn-decline" onclick="declineIncomingJob()">
+          ✕ DECLINE (PASS TO NEXT UNIT)
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bottom Navigation Bar (D6) -->
+  <nav class="eng-bottom-nav">
+    <button class="eng-nav-btn active" data-screen="job" onclick="switchEngScreen('job')">
+      <span class="eng-nav-icon">🚨</span>
+      <span>Active Job</span>
+    </button>
+    <button class="eng-nav-btn" data-screen="map" onclick="switchEngScreen('map')">
+      <span class="eng-nav-icon">🗺️</span>
+      <span>Field Map</span>
+    </button>
+    <button class="eng-nav-btn" data-screen="history" onclick="switchEngScreen('history')">
+      <span class="eng-nav-icon">📜</span>
+      <span>History</span>
+    </button>
+    <button class="eng-nav-btn" data-screen="profile" onclick="switchEngScreen('profile')">
+      <span class="eng-nav-icon">👤</span>
+      <span>Profile</span>
+    </button>
+  </nav>
+
+  <!-- PWA & Engineer Workflow Script -->
+  <script>
+    // State
+    const engState = {
+      token: localStorage.getItem('aquapilot_token') || '',
+      role: 'Engineer',
+      username: 'engineer1',
+      activeJob: null,
+      assignedQueue: [],
+      allJobs: [],
+      selectedJobId: null,
+      pendingModalWoId: null,
+      currentStep: 2, // Default to Accepted
+      offlineQueue: JSON.parse(localStorage.getItem('aquapilot_offline_queue') || '[]'),
+      isGpsActive: false,
+      gpsWatchId: null,
+      ws: null,
+      audioCtx: null
+    };
+
+    const STEP_NAMES = ["Assigned", "Accepted", "En Route", "On Site", "Inspecting", "Repairing", "Completed"];
+
+    // Initialize Service Worker
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('/static/sw.js').then((reg) => {
+          console.log('PWA Service Worker registered:', reg.scope);
+        }).catch((err) => {
+          console.warn('Service Worker registration failed:', err);
+        });
+      });
+    }
+
+    // Network Connectivity Listeners
+    window.addEventListener('online', () => {
+      document.getElementById('engOnlinePill').className = 'eng-pill online';
+      document.getElementById('engOnlinePill').textContent = '🟢 Online';
+      document.getElementById('engOfflineBanner').style.display = 'none';
+      flushOfflineQueue();
+    });
+
+    window.addEventListener('offline', () => {
+      document.getElementById('engOnlinePill').className = 'eng-pill offline';
+      document.getElementById('engOnlinePill').textContent = '🔴 Offline';
+      document.getElementById('engOfflineBanner').style.display = 'block';
+    });
+
+    // On Load
+    document.addEventListener('DOMContentLoaded', () => {
+      // Phase 3: Auth check & role guard
+      const rawUser = localStorage.getItem('aquapilot_user') || sessionStorage.getItem('aquapilot_user');
+      const token = localStorage.getItem('aquapilot_token') || sessionStorage.getItem('aquapilot_token');
+      if (!token || !rawUser) {
+        window.location.href = '/login?role=Engineer&msg=session_ended';
+        return;
+      }
+      try {
+        const u = JSON.parse(rawUser);
+        if (u.role !== 'Engineer' && u.role !== 'Admin') {
+          window.location.href = '/login?role=Engineer&msg=unauthorized_role';
+          return;
+        }
+        engState.token = token;
+        engState.role = u.role;
+        engState.username = u.username;
+        if (document.getElementById('engTechName')) {
+          document.getElementById('engTechName').textContent = u.full_name || u.username;
+        }
+      } catch (e) {
+        window.location.href = '/login?role=Engineer&msg=session_ended';
+        return;
+      }
+
+      initEngineerHubWebSocket();
+      loadActiveJob();
+    });
+
+    // Screen Navigation
+    function switchEngScreen(screenId) {
+      document.querySelectorAll('.eng-nav-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.getAttribute('data-screen') === screenId);
+      });
+      document.querySelectorAll('.eng-screen').forEach(screen => {
+        screen.classList.toggle('active', screen.id === `screen-${screenId}`);
+      });
+      if (screenId === 'map') {
+        loadEngineerMap();
+      } else if (screenId === 'history') {
+        loadHistoryDocket();
+      }
+    }
+
+    // WebSocket Connection to Real-Time Hub
+    function initEngineerHubWebSocket() {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${protocol}//${window.location.host}/ws/hub?token=${encodeURIComponent(engState.token)}&network_id=net3_valves`;
+
+      try {
+        engState.ws = new WebSocket(wsUrl);
+        engState.ws.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(event.data);
+            handleEngineerHubMessage(msg);
+          } catch (e) {}
+        };
+        engState.ws.onclose = () => {
+          setTimeout(initEngineerHubWebSocket, 3000);
+        };
+      } catch (e) {
+        console.error('Hub WS init failed:', e);
+      }
+    }
+
+    function handleEngineerHubMessage(msg) {
+      const { type, payload } = msg;
+      if (type === 'job_assigned') {
+        const isForMe = payload && (
+          payload.assigned_engineer_id === engState.username ||
+          (Array.isArray(payload.team_helpers) && payload.team_helpers.includes(engState.username))
+        );
+        if (isForMe) {
+          showIncomingJobModal(payload);
+          loadActiveJob();
+        }
+      } else if (type === 'workorder_updated') {
+        if (engState.activeJob && engState.activeJob.id === payload.workorder_id) {
+          syncStepToStatus(payload.status);
+        }
+        loadActiveJob();
+      }
+    }
+
+    // Pure Web Audio Emergency Siren
+    function playEmergencySiren() {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(440, ctx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.4);
+        osc.frequency.exponentialRampToValueAtTime(440, ctx.currentTime + 0.8);
+
+        gain.gain.setValueAtTime(0.4, ctx.currentTime);
+        gain.gain.linearRampToValueAtTime(0, ctx.currentTime + 1.2);
+
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 1.2);
+      } catch (e) {
+        console.log('Audio tone not supported:', e);
+      }
+    }
+
+    function showIncomingJobModal(payload) {
+      playEmergencySiren();
+      const modal = document.getElementById('sirenModal');
+      const wo = payload.workorder || payload;
+      engState.pendingModalWoId = wo.id || null;
+      const qPos = payload.queue_position || 1;
+      document.getElementById('sirenWoId').textContent = `${wo.id || 'WO-NEW'}${qPos > 1 ? ' (Queued #' + qPos + ')' : ''}`;
+      document.getElementById('sirenPipeId').textContent = `Pipe ${wo.pipe_id || payload.pipe_id || '113'}`;
+      modal.classList.remove('hidden');
+    }
+
+    async function acceptIncomingJob() {
+      document.getElementById('sirenModal').classList.add('hidden');
+      const targetWoId = engState.pendingModalWoId || (engState.activeJob ? engState.activeJob.id : null);
+      engState.pendingModalWoId = null;
+      if (targetWoId) {
+        engState.selectedJobId = targetWoId;
+        await updateWorkOrderStatus('Accepted', null, null, targetWoId);
+      }
+      loadActiveJob();
+    }
+
+    async function declineIncomingJob() {
+      document.getElementById('sirenModal').classList.add('hidden');
+      const targetWoId = engState.pendingModalWoId || (engState.activeJob ? engState.activeJob.id : null);
+      engState.pendingModalWoId = null;
+      const reason = prompt('Reason for declining this repair assignment:', 'Needs heavy excavator equipment') || 'Technician unavailable';
+      if (targetWoId) {
+        await updateWorkOrderStatus('DECLINED', null, reason, targetWoId);
+      }
+      loadActiveJob();
+    }
+
+    async function handleDeclineJob() {
+      if (!engState.activeJob) return;
+      const reason = prompt('Reason for declining this repair assignment:', 'Needs heavy excavator equipment') || 'Technician unavailable';
+      await updateWorkOrderStatus('DECLINED', null, reason);
+      alert('Job declined and returned to central control room queue.');
+      loadActiveJob();
+    }
+
+    async function handleRequestHelp() {
+      if (!engState.activeJob) return;
+      const notes = prompt('Explain help needed (e.g. Rupture deeper than expected, need excavator or backup team):', 'Excavator and backup team required') || 'Assistance requested';
+      await updateWorkOrderStatus('NEEDS_HELP', null, notes);
+      alert('Help request transmitted to control desk.');
+      loadActiveJob();
+    }
+
+    // Load Active Job & Assigned Work Queue
+    function pollJobUpdates() {
+      return loadActiveJob();
+    }
+    window.pollJobUpdates = pollJobUpdates;
+
+    function selectEngineerJob(woId) {
+      engState.selectedJobId = woId;
+      const found = (engState.allJobs || []).find(j => j.id === woId);
+      if (found) {
+        applySelectedJobToView(found);
+        renderAssignedQueue(engState.assignedQueue);
+      }
+    }
+
+    function renderAssignedQueue(queueJobs) {
+      const sec = document.getElementById('engAssignedQueueSection');
+      const list = document.getElementById('engAssignedQueueList');
+      const hdr = document.getElementById('engQueueHeader');
+      if (!sec || !list) return;
+
+      if (!queueJobs || queueJobs.length === 0) {
+        sec.style.display = 'none';
+        return;
+      }
+      sec.style.display = 'block';
+      if (hdr) hdr.textContent = `📋 My Assigned Work Queue (${queueJobs.length} Pending)`;
+
+      const currentId = engState.activeJob ? engState.activeJob.id : queueJobs[0].id;
+      list.innerHTML = queueJobs.map((j, idx) => {
+        const isSelected = j.id === currentId;
+        const qPos = j.queue_position || (idx + 1);
+        const targetPipe = j.actual_pipe_confirmed || j.suspected_pipe_id || '113';
+        const pct = j.progress_pct != null ? j.progress_pct : 14;
+        const label = j.step_label || j.status;
+        const isFirst = idx === 0;
+        const posBadge = isFirst
+          ? `<span class="badge badge-info" style="font-size:0.68rem;">#${qPos} ACTIVE</span>`
+          : `<span class="badge" style="background:#334155; color:#cbd5e1; font-size:0.68rem;">#${qPos} QUEUED</span>`;
+
+        return `
+          <div onclick="selectEngineerJob('${j.id}')" style="cursor:pointer; background:${isSelected ? '#172554' : '#0f172a'}; border:1px solid ${isSelected ? '#38bdf8' : '#334155'}; border-radius:8px; padding:10px 12px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+              <div style="font-size:0.84rem; font-weight:700; color:white;">${posBadge} ${j.id}</div>
+              <span style="font-size:0.74rem; color:#38bdf8; font-weight:600;">Pipe ${targetPipe}</span>
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-top:5px; font-size:0.74rem; color:#94a3b8;">
+              <span>${label} · Priority: <strong style="color:${j.priority === 'CRITICAL' ? '#f87171' : '#fbbf24'};">${j.priority || 'HIGH'}</strong></span>
+              <span><strong>${pct}%</strong> done</span>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function applySelectedJobToView(active) {
+      engState.activeJob = active;
+      engState.selectedJobId = active.id;
+      document.getElementById('activeJobContainer').style.display = 'block';
+      document.getElementById('noJobContainer').style.display = 'none';
+
+      const pipeVal = active.actual_pipe_confirmed || active.suspected_pipe_id || '113';
+      document.getElementById('jobWorkOrderId').textContent = active.id;
+      document.getElementById('jobTargetPipe').textContent = `Pipe ${pipeVal}`;
+      document.getElementById('confirmedPipeInput').value = pipeVal;
+
+      const qBadge = document.getElementById('jobQueuePosBadge');
+      if (qBadge) {
+        qBadge.textContent = active.queue_position ? `(Queue #${active.queue_position})` : '';
+      }
+      const pBadge = document.getElementById('jobPriorityBadge');
+      if (pBadge && active.priority) {
+        pBadge.textContent = `${active.priority} EMERGENCY`;
+      }
+      const locEl = document.getElementById('jobLocationNote');
+      if (locEl) {
+        locEl.textContent = active.engineer_notes || active.incident_notes || `Pipe ${pipeVal} sector`;
+      }
+      const leakEl = document.getElementById('jobLeakRate');
+      if (leakEl && active.leak_size != null) {
+        leakEl.textContent = `${(Number(active.leak_size) * 6000).toFixed(1)} L/s`;
+      }
+
+      syncStepToStatus(active.status);
+    }
+
+    async function loadActiveJob() {
+      try {
+        const res = await fetch('/api/workorders/my-jobs', {
+          headers: { 'Authorization': `Bearer ${engState.token}` }
+        });
+        if (!res.ok) throw new Error('Failed to load jobs');
+        const jobs = await res.json();
+        engState.allJobs = jobs || [];
+
+        const activeQueue = jobs.filter(j => {
+          const st = String(j.normalized_status || j.status || '').toUpperCase();
+          return !['COMPLETED', 'AWAITING_VERIFICATION', 'DECLINED', 'CLOSED'].includes(st);
+        });
+        engState.assignedQueue = activeQueue;
+
+        const preserved = engState.selectedJobId ? activeQueue.find(j => j.id === engState.selectedJobId) : null;
+        const active = preserved || activeQueue[0] || jobs[0];
+
+        if (active && !['DECLINED', 'CLOSED'].includes(String(active.normalized_status || active.status || '').toUpperCase())) {
+          applySelectedJobToView(active);
+          renderAssignedQueue(activeQueue);
+        } else {
+          engState.activeJob = null;
+          renderAssignedQueue([]);
+          document.getElementById('activeJobContainer').style.display = 'none';
+          document.getElementById('noJobContainer').style.display = 'block';
+        }
+      } catch (err) {
+        console.warn('Offline or fallback job loading:', err);
+      }
+    }
+
+    function syncStepToStatus(status) {
+      let norm = status;
+      if (norm === 'AWAITING_VERIFICATION' || norm === 'Completed') norm = 'Completed';
+      else if (norm === 'ASSIGNED' || norm === 'Assigned') norm = 'Assigned';
+      else if (norm === 'ACCEPTED' || norm === 'Accepted') norm = 'Accepted';
+      else if (norm === 'EN_ROUTE' || norm === 'En Route') norm = 'En Route';
+      else if (norm === 'ON_SITE' || norm === 'On Site') norm = 'On Site';
+      else if (norm === 'INSPECTING' || norm === 'Inspecting' || norm === 'NEEDS_HELP') norm = 'Inspecting';
+      else if (norm === 'REPAIRING' || norm === 'Repairing') norm = 'Repairing';
+      const idx = STEP_NAMES.indexOf(norm);
+      engState.currentStep = (idx >= 0) ? idx + 1 : 1;
+
+      document.querySelectorAll('#repairStepper .step-item').forEach(el => {
+        const stepNum = parseInt(el.getAttribute('data-step'));
+        el.classList.remove('current', 'completed');
+        if (stepNum < engState.currentStep) {
+          el.classList.add('completed');
+          el.querySelector('.step-num').textContent = '✓';
+        } else if (stepNum === engState.currentStep) {
+          el.classList.add('current');
+          el.querySelector('.step-num').textContent = stepNum;
+        } else {
+          el.querySelector('.step-num').textContent = stepNum;
+        }
+      });
+
+      // Update interactive action area
+      const titleEl = document.getElementById('actionStepTitle');
+      const descEl = document.getElementById('actionStepInstructions');
+      const btn = document.getElementById('stepperAdvanceBtn');
+      const confGroup = document.getElementById('onSiteConfirmationGroup');
+      const photoGroup = document.getElementById('evidencePhotoGroup');
+      const declineBtn = document.getElementById('btnDeclineJob');
+      const helpBtn = document.getElementById('btnNeedsHelp');
+
+      confGroup.style.display = (engState.currentStep === 4 || engState.currentStep === 5) ? 'block' : 'none';
+      photoGroup.style.display = (engState.currentStep === 6) ? 'block' : 'none';
+      if (declineBtn) declineBtn.style.display = (engState.currentStep === 1) ? 'flex' : 'none';
+      if (helpBtn) helpBtn.style.display = (engState.currentStep === 5) ? 'flex' : 'none';
+
+      if (engState.currentStep < 7) {
+        titleEl.textContent = `Current Step: ${STEP_NAMES[engState.currentStep - 1]}`;
+        descEl.textContent = `Tap below to transition state to ${STEP_NAMES[engState.currentStep]}.`;
+        btn.textContent = `⏩ Transition to: ${STEP_NAMES[engState.currentStep]}`;
+        btn.disabled = false;
+      } else {
+        titleEl.textContent = `Repair Completed (Awaiting Sign-off)`;
+        descEl.textContent = `Field repair work submitted. Central Desk must run hydraulic verification before closing.`;
+        btn.textContent = `✅ Repair Work Complete`;
+        btn.disabled = true;
+      }
+    }
+
+    // Advance 7-step repair stepper
+    async function advanceRepairStep() {
+      if (engState.currentStep >= 7) return;
+
+      const nextStatus = STEP_NAMES[engState.currentStep];
+      let confirmedPipe = null;
+
+      if (engState.currentStep === 4 || engState.currentStep === 5) {
+        confirmedPipe = document.getElementById('confirmedPipeInput').value.trim();
+      }
+
+      await updateWorkOrderStatus(nextStatus, confirmedPipe);
+      await loadActiveJob();
+    }
+
+    async function updateWorkOrderStatus(status, confirmedPipe = null, customNotes = null, overrideWoId = null) {
+      const targetWoId = overrideWoId || (engState.activeJob ? engState.activeJob.id : null);
+      if (!targetWoId) return;
+
+      const payload = {
+        status: status,
+        engineer_notes: customNotes || `Field engineer transitioned to ${status}`,
+        actual_pipe_confirmed: confirmedPipe
+      };
+
+      if (!navigator.onLine) {
+        queueOfflineAction({
+          type: 'UPDATE_STATUS',
+          url: `/api/workorders/${targetWoId}/status`,
+          payload
+        });
+        return;
+      }
+
+      try {
+        const res = await fetch(`/api/workorders/${targetWoId}/status`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${engState.token}`
+          },
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) throw new Error('Status transition failed');
+      } catch (err) {
+        queueOfflineAction({
+          type: 'UPDATE_STATUS',
+          url: `/api/workorders/${targetWoId}/status`,
+          payload
+        });
+      }
+    }
+
+    // Photo Compression via HTML5 Canvas (Max 1280px, quality 0.75)
+    function handlePhotoCapture(event) {
+      const file = event.target.files[0];
+      if (!file) return;
+
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        const img = new Image();
+        img.onload = () => {
+          const canvas = document.createElement('canvas');
+          let width = img.width;
+          let height = img.height;
+          const maxDim = 1280;
+
+          if (width > maxDim || height > maxDim) {
+            if (width > height) {
+              height = Math.round((height * maxDim) / width);
+              width = maxDim;
+            } else {
+              width = Math.round((width * maxDim) / height);
+              height = maxDim;
+            }
+          }
+
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, width, height);
+
+          const compressedB64 = canvas.toDataURL('image/jpeg', 0.75);
+
+          // Add preview
+          const previewContainer = document.getElementById('photoPreviewContainer');
+          const thumb = document.createElement('img');
+          thumb.className = 'photo-thumb';
+          thumb.src = compressedB64;
+          previewContainer.appendChild(thumb);
+
+          // Upload evidence
+          uploadPhotoEvidence(compressedB64);
+        };
+        img.src = e.target.result;
+      };
+      reader.readAsDataURL(file);
+    }
+
+    async function uploadPhotoEvidence(b64Content) {
+      if (!engState.activeJob) return;
+
+      const payload = {
+        incident_id: engState.activeJob.incident_id,
+        evidence_type: 'photo',
+        content: b64Content
+      };
+
+      if (!navigator.onLine) {
+        queueOfflineAction({
+          type: 'UPLOAD_EVIDENCE',
+          url: `/api/workorders/${engState.activeJob.id}/evidence`,
+          payload
+        });
+        return;
+      }
+
+      try {
+        await fetch(`/api/workorders/${engState.activeJob.id}/evidence`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${engState.token}`
+          },
+          body: JSON.stringify(payload)
+        });
+      } catch (e) {
+        queueOfflineAction({
+          type: 'UPLOAD_EVIDENCE',
+          url: `/api/workorders/${engState.activeJob.id}/evidence`,
+          payload
+        });
+      }
+    }
+
+    // Offline Queue Helpers
+    function queueOfflineAction(action) {
+      engState.offlineQueue.push(action);
+      localStorage.setItem('aquapilot_offline_queue', JSON.stringify(engState.offlineQueue));
+      alert('Offline: action saved locally and will auto-sync when network returns.');
+    }
+
+    async function flushOfflineQueue() {
+      if (!engState.offlineQueue.length) return;
+      const queue = [...engState.offlineQueue];
+      engState.offlineQueue = [];
+      localStorage.setItem('aquapilot_offline_queue', JSON.stringify([]));
+
+      for (const item of queue) {
+        try {
+          await fetch(item.url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${engState.token}`
+            },
+            body: JSON.stringify(item.payload)
+          });
+        } catch (e) {
+          engState.offlineQueue.push(item);
+        }
+      }
+      localStorage.setItem('aquapilot_offline_queue', JSON.stringify(engState.offlineQueue));
+    }
+
+    // Opt-In GPS Location Sharing (D5)
+    function toggleGpsTracking() {
+      const pill = document.getElementById('engGpsPill');
+      if (engState.isGpsActive) {
+        if (engState.gpsWatchId) navigator.geolocation.clearWatch(engState.gpsWatchId);
+        engState.isGpsActive = false;
+        pill.style.background = '#1e293b';
+        pill.style.color = '#cbd5e1';
+        pill.textContent = '📍 GPS: Off';
+      } else {
+        if (!navigator.geolocation) {
+          alert('Geolocation not supported by device.');
+          return;
+        }
+        engState.isGpsActive = true;
+        pill.style.background = '#1e3a8a';
+        pill.style.color = '#93c5fd';
+        pill.textContent = '📍 GPS: Live Sharing';
+
+        engState.gpsWatchId = navigator.geolocation.watchPosition((pos) => {
+          if (engState.ws && engState.ws.readyState === WebSocket.OPEN) {
+            engState.ws.send(JSON.stringify({
+              action: 'engineer_location',
+              lat: pos.coords.latitude,
+              lng: pos.coords.longitude,
+              accuracy_m: pos.coords.accuracy,
+              speed_kmh: pos.coords.speed ? (pos.coords.speed * 3.6) : 0
+            }));
+          }
+        }, (err) => {
+          console.warn('GPS error:', err);
+        }, { enableHighAccuracy: true });
+      }
+    }
+
+    // Web Push Subscription Request
+    async function requestPushSubscription() {
+      if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+        alert('Web Push is not supported on this browser.');
+        return;
+      }
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        const keyRes = await fetch('/api/push/vapid-public-key');
+        const keyData = await keyRes.json();
+
+        const convertedKey = urlBase64ToUint8Array(keyData.public_key);
+        const subscription = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: convertedKey
+        });
+
+        const subJson = subscription.toJSON();
+        await fetch('/api/push/subscribe', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${engState.token}`
+          },
+          body: JSON.stringify({
+            endpoint: subscription.endpoint,
+            p256dh: subJson.keys.p256dh,
+            auth: subJson.keys.auth
+          })
+        });
+
+        alert('Push notifications enabled! Emergency alerts will vibrate and sound on this phone.');
+      } catch (err) {
+        alert('Push subscription error: ' + err.message);
+      }
+    }
+
+    function urlBase64ToUint8Array(base64String) {
+      const padding = '='.repeat((4 - base64String.length % 4) % 4);
+      const base64 = (base64String + padding).replace(/\-/g, '+').replace(/_/g, '/');
+      const rawData = window.atob(base64);
+      const outputArray = new Uint8Array(rawData.length);
+      for (let i = 0; i < rawData.length; ++i) {
+        outputArray[i] = rawData.charCodeAt(i);
+      }
+      return outputArray;
+    }
+
+    // Load Clean SVG Network Map for Field Engineer
+    let engTopologyData = null;
+
+    async function loadEngineerMap() {
+      try {
+        const res = await fetch('/api/network/topology');
+        if (!res.ok) return;
+        const data = await res.json();
+        engTopologyData = data;
+
+        const pipesGroup = document.getElementById('engPipesGroup');
+        const nodesGroup = document.getElementById('engNodesGroup');
+        const svg = document.getElementById('engNetworkSvg');
+        if (!pipesGroup || !nodesGroup || !svg) return;
+
+        pipesGroup.innerHTML = '';
+        nodesGroup.innerHTML = '';
+
+        const bounds = data.bounds || { min_x: 0, max_x: 1000, min_y: 0, max_y: 650 };
+        const pad = 30;
+        const width = 1000, height = 650;
+        const spanX = (bounds.max_x - bounds.min_x) || 1.0;
+        const spanY = (bounds.max_y - bounds.min_y) || 1.0;
+
+        const nodeMap = {};
+        data.nodes.forEach(n => {
+          const sx = pad + ((n.x - bounds.min_x) / spanX) * (width - 2 * pad);
+          const sy = height - (pad + ((n.y - bounds.min_y) / spanY) * (height - 2 * pad));
+          nodeMap[n.id] = { ...n, sx, sy };
+        });
+
+        const activePipeId = engState.activeJob ? engState.activeJob.suspected_pipe_id : null;
+
+        // Draw pipes
+        data.links.forEach(l => {
+          const u = nodeMap[l.start];
+          const v = nodeMap[l.end];
+          if (u && v) {
+            const isBurst = activePipeId && l.id === activePipeId;
+            const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+            line.setAttribute('x1', u.sx);
+            line.setAttribute('y1', u.sy);
+            line.setAttribute('x2', v.sx);
+            line.setAttribute('y2', v.sy);
+            line.setAttribute('stroke', isBurst ? '#ef4444' : '#38bdf8');
+            line.setAttribute('stroke-width', isBurst ? '6' : '3');
+            line.setAttribute('opacity', isBurst ? '1.0' : '0.85');
+            pipesGroup.appendChild(line);
+
+            if (isBurst) {
+              const pulseCircle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+              pulseCircle.setAttribute('cx', (u.sx + v.sx) / 2);
+              pulseCircle.setAttribute('cy', (u.sy + v.sy) / 2);
+              pulseCircle.setAttribute('r', '14');
+              pulseCircle.setAttribute('fill', '#ef4444');
+              pulseCircle.setAttribute('opacity', '0.7');
+              pipesGroup.appendChild(pulseCircle);
+            }
+          }
+        });
+
+        // Draw nodes
+        data.nodes.forEach(n => {
+          const pt = nodeMap[n.id];
+          if (pt) {
+            const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+            circle.setAttribute('cx', pt.sx);
+            circle.setAttribute('cy', pt.sy);
+            circle.setAttribute('r', (n.type === 'tank' || n.type === 'reservoir') ? '8' : (n.sensor ? '6' : '3.5'));
+            circle.setAttribute('fill', (n.type === 'tank' || n.type === 'reservoir') ? '#16a34a' : (n.sensor ? '#9333ea' : '#64748b'));
+            nodesGroup.appendChild(circle);
+          }
+        });
+
+        // Update notice banner
+        const discEl = document.getElementById('engMapDisclaimer');
+        if (discEl) {
+          discEl.textContent = data.layout_notice || (data.is_schematic_layout ? 'Schematic layout (no location data in file)' : 'EPANET Grid Coordinates');
+        }
+
+        if (activePipeId) {
+          centerMapOnJob();
+        }
+      } catch (e) {
+        console.error('Field map error:', e);
+      }
+    }
+
+    function centerMapOnJob() {
+      const activePipeId = engState.activeJob ? engState.activeJob.suspected_pipe_id : null;
+      if (!activePipeId || !engTopologyData) {
+        alert('No active rupture assignment currently selected.');
+        return;
+      }
+      alert(`Focused field view on suspected rupture pipe ${activePipeId}.`);
+    }
+
+    function loadHistoryDocket() {
+      const container = document.getElementById('engHistoryList');
+      const doneJobs = (engState.allJobs || []).filter(j => {
+        const st = String(j.normalized_status || j.status || '').toUpperCase();
+        return ['AWAITING_VERIFICATION', 'COMPLETED', 'CLOSED'].includes(st);
+      });
+      if (doneJobs.length === 0) {
+        container.innerHTML = `<div class="card" style="background:var(--eng-card); color:var(--eng-muted); font-size:0.85rem;">No completed work orders recorded yet for ${engState.username}.</div>`;
+        return;
+      }
+      container.innerHTML = doneJobs.map(j => `
+        <div class="card" style="background:var(--eng-card); margin-bottom:10px;">
+          <div style="display:flex; justify-content:space-between;">
+            <strong>${j.id}</strong>
+            <span class="badge badge-success">${j.step_label || j.status}</span>
+          </div>
+          <div style="font-size:0.8rem; color:var(--eng-muted); margin-top:4px;">Pipe ${j.actual_pipe_confirmed || j.suspected_pipe_id || 'N/A'} — ${j.engineer_notes || 'Repair submitted'}</div>
+          <div style="font-size:0.75rem; color:#94a3b8; margin-top:4px;">Incident: ${j.incident_id} · Updated: ${(j.updated_at || '').replace('T', ' ').substring(0, 16)}</div>
+        </div>
+      `).join('');
+    }
+
+    function logoutEngineer() {
+      localStorage.removeItem('aquapilot_token');
+      localStorage.removeItem('aquapilot_role');
+      localStorage.removeItem('aquapilot_user');
+      sessionStorage.removeItem('aquapilot_token');
+      sessionStorage.removeItem('aquapilot_user');
+      window.location.href = '/login?role=Engineer';
+    }
+  </script>
+</body>
+</html>
