@@ -159,13 +159,15 @@
     return res;
   }
 
-  // Only execute Citizen Portal logic when on report.html
-  if (!document.getElementById("viewerReportPortal")) {
+  const isViewerPortal = !!document.getElementById("viewerReportPortal");
+  const opPanelHost = document.getElementById("citizenReportsPanel");
+  if (!isViewerPortal && !opPanelHost) {
     return;
   }
 
   const portalState = {
     lang: localStorage.getItem("aquapilot_lang") || "en",
+    networkId: "net3_valves",
     geometry: null,
     transform: null,
     pinX: null,
@@ -471,6 +473,7 @@
       const res = await apiFetch("/api/reports/form-config");
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Unable to load form options.");
+      if (data.network_id) portalState.networkId = data.network_id;
 
       if (issueSel) {
         issueSel.textContent = "";
@@ -743,6 +746,500 @@
 
     document.getElementById("refreshReportsBtn")?.addEventListener("click", loadMyReports);
 
+    // Refresh-safe startup: load REST state first, then open filtered WebSocket with last_event_id
     await Promise.all([loadFormConfig(), loadMyReports()]);
+    connectViewerReportsHub();
   });
+
+  let _viewerHubWs = null;
+  let _viewerReconnectTimer = null;
+
+  function connectViewerReportsHub() {
+    if (!isViewerPortal) return;
+    const token = getAuthToken();
+    if (!token) return;
+    if (_viewerHubWs && (_viewerHubWs.readyState === WebSocket.OPEN || _viewerHubWs.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
+    const storageKey = "aquapilot_viewer_last_event_id";
+    const lastId = parseInt(sessionStorage.getItem(storageKey) || "0", 10) || 0;
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const netId = portalState.networkId || "net3_valves";
+    const wsUrl = `${proto}//${window.location.host}/ws/hub?token=${encodeURIComponent(token)}&network_id=${encodeURIComponent(netId)}&last_event_id=${lastId}`;
+
+    try {
+      _viewerHubWs = new WebSocket(wsUrl);
+      _viewerHubWs.onmessage = async (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.event_id) {
+            const prev = parseInt(sessionStorage.getItem(storageKey) || "0", 10) || 0;
+            if (msg.event_id > prev) sessionStorage.setItem(storageKey, String(msg.event_id));
+          }
+          if (msg.type === "report_updated" || msg.type === "report_resolved") {
+            const p = msg.payload || {};
+            const fb = document.getElementById("myReportsFeedback");
+            if (fb && p.status_message) {
+              fb.className = "alert-box " + (msg.type === "report_resolved" ? "alert-ok" : "alert-warn");
+              fb.textContent = `${p.status_label || "Update"}: ${p.status_message}`;
+            }
+            await loadMyReports();
+          }
+        } catch (_) {}
+      };
+      _viewerHubWs.onclose = () => {
+        clearTimeout(_viewerReconnectTimer);
+        _viewerReconnectTimer = setTimeout(connectViewerReportsHub, 3500);
+      };
+    } catch (_) {}
+  }
+
+  // =========================================================================
+  // OPERATOR / ADMIN LAZY-LOADED "CITIZEN REPORTS" PANEL (console.html)
+  // =========================================================================
+  function playSoftReportChime() {
+    try {
+      if (localStorage.getItem("aquapilot_muted") === "true") return;
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(523.25, now);
+      osc.frequency.exponentialRampToValueAtTime(659.25, now + 0.16);
+      gain.gain.setValueAtTime(0.04, now);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.35);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.36);
+    } catch (_) {}
+  }
+
+  function initOperatorReportsPanel() {
+    const panel = document.getElementById("citizenReportsPanel");
+    if (!panel) return;
+    const user = getStoredUser();
+    if (!user || (user.role !== "Operator" && user.role !== "Admin")) return;
+
+    panel.classList.remove("hidden");
+    const opState = {
+      reports: [],
+      openIncidents: [],
+      formConfig: null,
+      statusFilter: "ALL",
+      zoneFilter: "ALL",
+    };
+
+    // Build static shell once cleanly
+    panel.innerHTML = `
+      <div style="border: 1px solid #cbd5e1; border-radius: 12px; background: #ffffff; padding: 16px;">
+        <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-bottom:12px;">
+          <div style="display:flex; align-items:center; gap:10px;">
+            <h3 style="margin:0; font-size:17px;">📣 Citizen Reports (Unverified Incoming)</h3>
+            <span id="citizenReportsNewBadge" style="background:#dbeafe; color:#1e40af; font-weight:700; font-size:12px; padding:3px 10px; border-radius:999px;">0 new</span>
+          </div>
+          <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+            <select id="opRepStatusFilter" class="input-sm">
+              <option value="ALL">All Statuses</option>
+              <option value="RECEIVED">Received (New)</option>
+              <option value="UNDER_REVIEW">Under Review</option>
+              <option value="CREW_ON_THE_WAY">Crew on the way</option>
+              <option value="BEING_REPAIRED">Being repaired</option>
+              <option value="RESOLVED">Resolved</option>
+              <option value="ALREADY_REPORTED">Duplicate</option>
+              <option value="NOT_CONFIRMED">Not confirmed</option>
+            </select>
+            <select id="opRepZoneFilter" class="input-sm">
+              <option value="ALL">All Zones</option>
+            </select>
+            <button type="button" id="opRepLogCallerToggleBtn" class="btn btn-secondary btn-sm">+ Log Caller Report</button>
+            <button type="button" id="opRepRefreshBtn" class="btn btn-secondary btn-sm">🔄 Refresh</button>
+          </div>
+        </div>
+        <div id="citizenReportsNotice" class="hidden" style="margin-bottom:10px; padding:10px 12px; border-radius:8px; font-size:13px;"></div>
+        <div id="opCallerReportBox" class="hidden" style="margin-bottom:12px; padding:12px; border:1px solid #e2e8f0; border-radius:10px; background:#f8fafc;">
+          <div style="font-weight:700; margin-bottom:8px; font-size:14px;">Log Citizen Phone / Walk-in Report</div>
+          <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:8px;">
+            <input id="opCallerName" type="text" class="input-sm" placeholder="Caller name (optional)" maxlength="80">
+            <select id="opCallerIssue" class="input-sm"></select>
+            <select id="opCallerZone" class="input-sm"></select>
+            <select id="opCallerSev" class="input-sm">
+              <option value="Medium">Medium</option>
+              <option value="Small">Small</option>
+              <option value="Large">Large</option>
+            </select>
+            <input id="opCallerLandmark" type="text" class="input-sm" placeholder="Landmark / address *" maxlength="200">
+            <input id="opCallerPhone" type="tel" class="input-sm" placeholder="Phone (optional)" maxlength="20">
+          </div>
+          <div style="display:flex; gap:8px; margin-top:8px; align-items:center;">
+            <input id="opCallerDesc" type="text" class="input-sm" style="flex:1;" placeholder="Short details..." maxlength="500">
+            <button type="button" id="opCallerSubmitBtn" class="btn btn-primary btn-sm">Save Caller Report</button>
+          </div>
+        </div>
+        <div id="citizenReportsList" style="display:flex; flex-direction:column; gap:12px;"></div>
+      </div>
+    `;
+
+    function setPanelNotice(text, kind) {
+      const box = document.getElementById("citizenReportsNotice");
+      if (!box) return;
+      if (!text) {
+        box.classList.add("hidden");
+        box.textContent = "";
+        return;
+      }
+      box.classList.remove("hidden");
+      box.style.background = kind === "err" ? "#fee2e2" : kind === "ok" ? "#dcfce7" : "#dbeafe";
+      box.style.color = kind === "err" ? "#991b1b" : kind === "ok" ? "#166534" : "#1e40af";
+      box.textContent = text;
+    }
+
+    async function runCardAction(url, body, okMsg) {
+      try {
+        const res = await apiFetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body || {}),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || "Action failed.");
+        setPanelNotice(okMsg, "ok");
+        await refreshOperatorReports();
+        if (typeof window.loadIncidentsQueue === "function") {
+          window.loadIncidentsQueue();
+        }
+      } catch (err) {
+        setPanelNotice(err.message || "Could not complete action.", "err");
+      }
+    }
+
+    function renderOperatorReports() {
+      const listEl = document.getElementById("citizenReportsList");
+      const badgeEl = document.getElementById("citizenReportsNewBadge");
+      if (!listEl) return;
+      listEl.textContent = "";
+
+      if (badgeEl) {
+        badgeEl.textContent = `${opState.newCount || 0} new`;
+      }
+
+      if (!opState.reports.length) {
+        const empty = document.createElement("div");
+        empty.style.cssText = "color:#64748b; font-size:13px; padding:10px 0;";
+        empty.textContent = "No citizen reports matching the current filter for the active network.";
+        listEl.appendChild(empty);
+        return;
+      }
+
+      const openIncList = (opState.openIncidents || []).filter((i) => String(i.status || "").toUpperCase() !== "CLOSED");
+
+      for (const r of opState.reports) {
+        const card = document.createElement("div");
+        card.setAttribute("data-report-id", r.id);
+        card.style.cssText = "border:1px solid #e2e8f0; border-radius:10px; padding:12px; background:#f8fafc; display:flex; flex-direction:column; gap:8px;";
+
+        const top = document.createElement("div");
+        top.style.cssText = "display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; align-items:center;";
+        const title = document.createElement("strong");
+        title.textContent = `${r.id} • ${r.issue_type} (${r.severity}) — Unverified report`;
+        const stPill = document.createElement("span");
+        stPill.style.cssText = "padding:3px 10px; border-radius:999px; font-size:12px; font-weight:700; background:#e0e7ff; color:#1e3a8a;";
+        stPill.textContent = r.status_label || r.status_code;
+        top.appendChild(title);
+        top.appendChild(stPill);
+        card.appendChild(top);
+
+        const meta = document.createElement("div");
+        meta.style.cssText = "font-size:13px; color:#334155;";
+        const when = r.created_at ? new Date(r.created_at).toLocaleString() : "";
+        const phoneStr = r.phone_private ? ` • Tel: ${r.phone_private}` : "";
+        meta.textContent = `Reporter: ${r.reporter_name || r.reporter_username}${phoneStr} • Zone: ${r.zone} • Landmark: ${r.landmark} • ${when}`;
+        card.appendChild(meta);
+
+        if (r.description) {
+          const d = document.createElement("div");
+          d.style.cssText = "font-size:13px; color:#0f172a;";
+          d.textContent = r.description;
+          card.appendChild(d);
+        }
+
+        // Context chips: pin, GPS, nearby duplicates, zone sensor alerts, linked incident
+        const chips = document.createElement("div");
+        chips.style.cssText = "display:flex; flex-wrap:wrap; gap:6px; font-size:12px;";
+        const mkChip = (txt, bg, fg) => {
+          const sp = document.createElement("span");
+          sp.style.cssText = `padding:2px 8px; border-radius:6px; background:${bg}; color:${fg}; font-weight:600;`;
+          sp.textContent = txt;
+          return sp;
+        };
+        if (r.pin_x !== null && r.pin_y !== null) {
+          chips.appendChild(mkChip(`Pinned near ${r.pin_pipe_id || "network"} (${r.pin_x}, ${r.pin_y})`, "#f1f5f9", "#334155"));
+        }
+        if (r.gps_lat !== null && r.gps_lon !== null) {
+          chips.appendChild(mkChip(`GPS: ${r.gps_lat}, ${r.gps_lon}`, "#f1f5f9", "#334155"));
+        }
+        if (r.similar_nearby_count > 0) {
+          chips.appendChild(mkChip(`${r.similar_nearby_count} similar nearby (6h)`, "#fef3c7", "#92400e"));
+        }
+        if (Array.isArray(r.zone_sensor_incidents) && r.zone_sensor_incidents.length > 0) {
+          const ids = r.zone_sensor_incidents.map((z) => `${z.id} (${z.suspected_pipe_id})`).join(", ");
+          chips.appendChild(mkChip(`Sensors flagged in zone: ${ids}`, "#fee2e2", "#991b1b"));
+        }
+        if (r.linked_incident) {
+          chips.appendChild(mkChip(`Linked Incident: ${r.linked_incident.id} [${r.linked_incident.status}]`, "#dcfce7", "#166534"));
+        }
+        card.appendChild(chips);
+
+        if (r.has_photo && r.photo_url) {
+          const pWrap = document.createElement("div");
+          const pBtn = document.createElement("button");
+          pBtn.type = "button";
+          pBtn.className = "btn btn-secondary btn-sm";
+          pBtn.textContent = "📷 View Citizen Photo";
+          let imgEl = null;
+          pBtn.addEventListener("click", async () => {
+            if (imgEl) {
+              imgEl.classList.toggle("hidden");
+              return;
+            }
+            const res = await apiFetch(r.photo_url);
+            if (res.ok) {
+              const blob = await res.blob();
+              imgEl = document.createElement("img");
+              imgEl.src = URL.createObjectURL(blob);
+              imgEl.style.cssText = "max-height:160px; border-radius:8px; display:block; margin-top:6px;";
+              pWrap.appendChild(imgEl);
+            }
+          });
+          pWrap.appendChild(pBtn);
+          card.appendChild(pWrap);
+        }
+
+        // Actions when report is not finalized
+        const isFinal = r.status_code === "RESOLVED" || r.status_code === "NOT_CONFIRMED" || r.status_code === "ALREADY_REPORTED";
+        if (!isFinal) {
+          const actBar = document.createElement("div");
+          actBar.style.cssText = "display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding-top:4px; border-top:1px solid #e2e8f0;";
+
+          if (!r.linked_incident) {
+            const pipeSel = document.createElement("select");
+            pipeSel.className = "input-sm";
+            (r.candidate_pipes || []).forEach((cp) => {
+              const o = document.createElement("option");
+              o.value = cp.pipe_id;
+              o.textContent = `${cp.pipe_id} (${cp.reason || cp.zone || ""})`;
+              pipeSel.appendChild(o);
+            });
+            const verBtn = document.createElement("button");
+            verBtn.type = "button";
+            verBtn.className = "btn btn-primary btn-sm";
+            verBtn.textContent = "Verify & create incident";
+            verBtn.addEventListener("click", async () => {
+              verBtn.disabled = true;
+              await runCardAction(`/api/reports/${r.id}/verify`, { pipe_id: pipeSel.value }, `Verified ${r.id} -> created SUSPECTED incident (Citizen report).`);
+              verBtn.disabled = false;
+            });
+            actBar.appendChild(pipeSel);
+            actBar.appendChild(verBtn);
+
+            if (openIncList.length > 0) {
+              const incSel = document.createElement("select");
+              incSel.className = "input-sm";
+              openIncList.forEach((inc) => {
+                const o = document.createElement("option");
+                o.value = inc.id;
+                o.textContent = `${inc.id} (${inc.suspected_pipe_id})`;
+                incSel.appendChild(o);
+              });
+              const linkBtn = document.createElement("button");
+              linkBtn.type = "button";
+              linkBtn.className = "btn btn-secondary btn-sm";
+              linkBtn.textContent = "Link to existing";
+              linkBtn.addEventListener("click", () => runCardAction(`/api/reports/${r.id}/link`, { incident_id: incSel.value }, `Linked ${r.id} to ${incSel.value}.`));
+              actBar.appendChild(incSel);
+              actBar.appendChild(linkBtn);
+            }
+
+            const peerList = opState.reports.filter((p) => p.id !== r.id);
+            if (peerList.length > 0) {
+              const dupSel = document.createElement("select");
+              dupSel.className = "input-sm";
+              peerList.slice(0, 15).forEach((p) => {
+                const o = document.createElement("option");
+                o.value = p.id;
+                o.textContent = `Dup of ${p.id}`;
+                dupSel.appendChild(o);
+              });
+              const dupBtn = document.createElement("button");
+              dupBtn.type = "button";
+              dupBtn.className = "btn btn-secondary btn-sm";
+              dupBtn.textContent = "Mark duplicate";
+              dupBtn.addEventListener("click", () => runCardAction(`/api/reports/${r.id}/duplicate`, { original_report_id: dupSel.value }, `Marked ${r.id} duplicate of ${dupSel.value}.`));
+              actBar.appendChild(dupSel);
+              actBar.appendChild(dupBtn);
+            }
+          }
+
+          // Inline Reason / Question input + Reject & Ask buttons
+          const msgInput = document.createElement("input");
+          msgInput.type = "text";
+          msgInput.className = "input-sm";
+          msgInput.placeholder = "Note / reason for citizen...";
+          msgInput.style.minWidth = "180px";
+
+          const askBtn = document.createElement("button");
+          askBtn.type = "button";
+          askBtn.className = "btn btn-secondary btn-sm";
+          askBtn.textContent = "Ask for more details";
+          askBtn.addEventListener("click", () => {
+            const msg = (msgInput.value || "").trim() || "Could you share the nearest house number or street corner?";
+            runCardAction(`/api/reports/${r.id}/ask-info`, { message: msg }, `Requested more details on ${r.id}.`);
+          });
+
+          const rejBtn = document.createElement("button");
+          rejBtn.type = "button";
+          rejBtn.className = "btn btn-secondary btn-sm";
+          rejBtn.textContent = "Reject / Not confirmed";
+          rejBtn.addEventListener("click", () => {
+            const reason = (msgInput.value || "").trim() || "Inspected — no active water fault found at location.";
+            runCardAction(`/api/reports/${r.id}/reject`, { reason }, `Marked ${r.id} Not confirmed.`);
+          });
+
+          actBar.appendChild(msgInput);
+          actBar.appendChild(askBtn);
+          actBar.appendChild(rejBtn);
+          card.appendChild(actBar);
+        }
+
+        listEl.appendChild(card);
+      }
+    }
+
+    async function refreshOperatorReports() {
+      try {
+        const qs = new URLSearchParams();
+        if (opState.statusFilter && opState.statusFilter !== "ALL") qs.set("status_filter", opState.statusFilter);
+        if (opState.zoneFilter && opState.zoneFilter !== "ALL") qs.set("zone", opState.zoneFilter);
+
+        const [repRes, cfgRes, incRes] = await Promise.all([
+          apiFetch(`/api/reports?${qs.toString()}`),
+          apiFetch("/api/reports/form-config"),
+          apiFetch("/api/incidents"),
+        ]);
+        if (!repRes.ok) {
+          const e = await repRes.json().catch(() => ({}));
+          throw new Error(e.detail || "Unable to load citizen reports.");
+        }
+        const repData = await repRes.json();
+        opState.reports = repData.reports || [];
+        opState.newCount = repData.new_count || 0;
+
+        if (cfgRes.ok) {
+          const cfg = await cfgRes.json();
+          opState.formConfig = cfg;
+          const zFilter = document.getElementById("opRepZoneFilter");
+          const callerZone = document.getElementById("opCallerZone");
+          const callerIssue = document.getElementById("opCallerIssue");
+          if (zFilter && zFilter.options.length <= 1) {
+            (cfg.zones || []).forEach((z) => {
+              const o = document.createElement("option");
+              o.value = z;
+              o.textContent = z;
+              zFilter.appendChild(o);
+            });
+          }
+          if (callerZone && callerZone.options.length === 0) {
+            (cfg.zones || []).forEach((z) => {
+              const o = document.createElement("option");
+              o.value = z;
+              o.textContent = z;
+              callerZone.appendChild(o);
+            });
+          }
+          if (callerIssue && callerIssue.options.length === 0) {
+            (cfg.issue_types || []).forEach((it) => {
+              const o = document.createElement("option");
+              o.value = it;
+              o.textContent = it;
+              callerIssue.appendChild(o);
+            });
+          }
+        }
+        if (incRes.ok) {
+          opState.openIncidents = await incRes.json();
+        }
+        renderOperatorReports();
+      } catch (err) {
+        setPanelNotice(err.message || "Citizen reports panel unavailable.", "err");
+      }
+    }
+
+    document.getElementById("opRepStatusFilter")?.addEventListener("change", (e) => {
+      opState.statusFilter = e.target.value;
+      refreshOperatorReports();
+    });
+    document.getElementById("opRepZoneFilter")?.addEventListener("change", (e) => {
+      opState.zoneFilter = e.target.value;
+      refreshOperatorReports();
+    });
+    document.getElementById("opRepRefreshBtn")?.addEventListener("click", refreshOperatorReports);
+    document.getElementById("opRepLogCallerToggleBtn")?.addEventListener("click", () => {
+      document.getElementById("opCallerReportBox")?.classList.toggle("hidden");
+    });
+    document.getElementById("opCallerSubmitBtn")?.addEventListener("click", async () => {
+      const landmark = (document.getElementById("opCallerLandmark")?.value || "").trim();
+      if (!landmark) {
+        setPanelNotice("Please enter a landmark for the caller report.", "err");
+        return;
+      }
+      await runCardAction("/api/reports", {
+        caller_name: (document.getElementById("opCallerName")?.value || "").trim(),
+        issue_type: document.getElementById("opCallerIssue")?.value || "Burst pipe",
+        zone: document.getElementById("opCallerZone")?.value || "",
+        severity: document.getElementById("opCallerSev")?.value || "Medium",
+        landmark,
+        phone: (document.getElementById("opCallerPhone")?.value || "").trim(),
+        description: (document.getElementById("opCallerDesc")?.value || "").trim(),
+      }, "Caller report saved.");
+      document.getElementById("opCallerLandmark").value = "";
+      document.getElementById("opCallerDesc").value = "";
+    });
+
+    // Hook existing console WebSocket handler without editing app.js
+    const origHandleHub = window.handleHubMessage;
+    if (typeof origHandleHub === "function" && !origHandleHub._citizenReportsHooked) {
+      window.handleHubMessage = function (msg) {
+        origHandleHub(msg);
+        if (!msg) return;
+        if (msg.type === "report_created") {
+          const p = msg.payload || {};
+          setPanelNotice(`New citizen report: ${p.issue_type || "Issue"} in ${p.zone || ""} (${p.landmark || ""})`, "info");
+          if (typeof window.showToast === "function") {
+            window.showToast(`Citizen report: ${p.issue_type || ""} in ${p.zone || ""}`, "info");
+          }
+          playSoftReportChime();
+          refreshOperatorReports();
+        } else if (msg.type === "report_updated" || msg.type === "report_resolved") {
+          refreshOperatorReports();
+        } else if (msg.type === "network_changed") {
+          refreshOperatorReports();
+        }
+      };
+      window.handleHubMessage._citizenReportsHooked = true;
+    }
+
+    refreshOperatorReports();
+  }
+
+  if (!isViewerPortal && opPanelHost) {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", initOperatorReportsPanel);
+    } else {
+      initOperatorReportsPanel();
+    }
+  }
 })();

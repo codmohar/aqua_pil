@@ -116,16 +116,29 @@ class RealTimeHub:
 
         # 2. Replay events missed during disconnection if last_event_id is specified
         if last_event_id > 0:
+            from . import reports as _reports
+            grievance_on = _reports.is_grievance_mode_enabled()
             missed = store.get_events(network_id=active_net, since_id=last_event_id, limit=50)
             role = meta["role"]
+            uname = meta["username"]
             for ev in missed:
                 target_roles = ev.get("target_roles", ["*"])
+                payload_raw = ev.get("payload")
+                owner = payload_raw.get("_target_owner") if isinstance(payload_raw, dict) else None
+                if grievance_on and role == "Viewer":
+                    if ev.get("event_type") not in ("report_updated", "report_resolved") or owner != uname:
+                        continue
                 if role == "Admin" or "*" in target_roles or "all" in target_roles or role in target_roles:
+                    safe_payload = (
+                        {k: v for k, v in payload_raw.items() if k != "_target_owner"}
+                        if isinstance(payload_raw, dict)
+                        else payload_raw
+                    )
                     ev_msg = {
                         "event_id": ev["id"],
                         "network_id": ev["network_id"],
                         "type": ev["event_type"],
-                        "payload": ev["payload"],
+                        "payload": safe_payload,
                         "timestamp": ev["timestamp"],
                         "is_replay": True
                     }
@@ -169,6 +182,13 @@ class RealTimeHub:
         }
 
         # 2. Transmit to active matching connections
+        from . import reports as _reports
+        grievance_on = _reports.is_grievance_mode_enabled()
+        owner = payload.get("_target_owner") if isinstance(payload, dict) else None
+        if isinstance(payload, dict) and "_target_owner" in payload:
+            event_msg = dict(event_msg)
+            event_msg["payload"] = {k: v for k, v in payload.items() if k != "_target_owner"}
+
         dead_sockets = []
         for ws, client_meta in list(self.active_connections.items()):
             # Filter by network (allow 'all' to pass to everyone)
@@ -178,13 +198,19 @@ class RealTimeHub:
 
             # Role-based visibility filtering
             client_role = client_meta.get("role", "Public")
-            is_authorized = (
-                client_role == "Admin" or
-                not target_roles or
-                "*" in target_roles or
-                "all" in target_roles or
-                client_role in target_roles
-            )
+            if grievance_on and client_role == "Viewer":
+                is_authorized = (
+                    event_type in ("report_updated", "report_resolved")
+                    and owner == client_meta.get("username")
+                )
+            else:
+                is_authorized = (
+                    client_role == "Admin" or
+                    not target_roles or
+                    "*" in target_roles or
+                    "all" in target_roles or
+                    client_role in target_roles
+                )
 
             if not is_authorized:
                 continue

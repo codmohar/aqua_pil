@@ -1289,6 +1289,8 @@ def list_incidents(all_networks: bool = False):
             inc["workorder_id"] = wo["id"]
             inc["workorder_progress_pct"] = prog["progress_pct"]
             inc["workorder_step_label"] = prog["step_label"]
+        if reports.is_grievance_mode_enabled():
+            inc["linked_citizen_reports"] = reports.get_linked_reports_summary_for_incident(inc["id"])
     return incidents
 
 
@@ -1437,6 +1439,8 @@ def approve_plan(incident_id: str, req: ApprovePlanRequest, user: dict = Depends
         source_user=user.get("username")
     )
 
+    reports.sync_reports_for_incident(incident_id, actor_username=user.get("username", "operator"))
+
     return {"status": "success", "message": f"Plan approved for incident {incident_id}", "incident_status": target_status, "plan": plan_dict}
 
 
@@ -1538,6 +1542,8 @@ def assign_engineer(incident_id: str, req: AssignEngineerRequest, user: dict = D
         target_roles=["*"],
         source_user=user.get("username")
     )
+
+    reports.sync_reports_for_incident(incident_id, actor_username=user.get("username", "operator"))
 
     return {
         "status": "success",
@@ -1718,6 +1724,8 @@ def update_workorder_status(workorder_id: str, req: WorkOrderStatusRequest, user
         target_roles=["*"],
         source_user=current_username
     )
+
+    reports.sync_reports_for_incident(incident_id, actor_username=current_username)
 
     return {
         "status": "success",
@@ -1973,6 +1981,8 @@ def close_incident(incident_id: str, req: CloseIncidentRequest, user: dict = Dep
         source_user=admin_user
     )
 
+    reports.sync_reports_for_incident(incident_id, actor_username=admin_user)
+
     return {
         "status": "success",
         "message": f"Incident {incident_id} successfully closed and permanently archived in Activity History by Admin.",
@@ -2043,6 +2053,8 @@ def get_activity_detail(incident_id: str, user: dict = Depends(get_current_user)
     role = user.get("role", "Viewer")
     if role == "Engineer" and rec.get("assigned_engineer_id") != user.get("username"):
         raise HTTPException(status_code=403, detail="Engineers can only view their own completed jobs.")
+    if role in ("Admin", "Operator") and reports.is_grievance_mode_enabled():
+        rec["linked_citizen_reports"] = reports.get_linked_reports_summary_for_incident(incident_id)
     return rec
 
 

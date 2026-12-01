@@ -144,6 +144,17 @@ AquaPilot includes an optional, strictly isolated geographic map overlay (`aquap
 
 ---
 
+## 📣 Optional Citizen Reports (`VIEWER_GRIEVANCE_MODE`)
+
+Set `VIEWER_GRIEVANCE_MODE=true` in `.env` (default `false`) to turn the **Viewer** role into a dedicated single-screen citizen grievance reporting portal while keeping all existing operator/engineer workflows unchanged:
+
+- **Citizen Portal (`/report`)**: When enabled, signed-in Viewers land exclusively on `/report` (`report.html` + `report.js`) with a mobile-friendly `360px` layout, `English / हिन्दी / ಕನ್ನಡ` toggle, dynamic network zones & Admin-editable issue types, optional read-only street sketch pin (`GET /api/reports/geometry` with all pipe/node IDs stripped), opt-in browser geolocation, device-compressed photo upload (`JPEG`/`PNG`/`WebP`), private phone field, live `"My reports"` tracker (`Received` → `Under review` → `Crew on the way` → `Being repaired` → `Resolved`), and conditional helpline banner.
+- **Strict Lockdown & Privacy**: With `VIEWER_GRIEVANCE_MODE=true`, Viewer tokens receive HTTP `403` on all non-report API routes (`/api/network/*`, `/api/incidents`, `/api/activity-history`, `/api/performance`, `/api/maps/*`, etc.), and `/ws/hub` delivers only the owning citizen's `report_updated` / `report_resolved` events (never burst/incident events or other citizens' reports). Phone numbers and GPS coordinates remain visible exclusively to Operator/Admin.
+- **Operator/Admin Queue Panel**: Lazily loads inside the Incidents Queue (`#citizenReportsPanel`) with nearby duplicate counts, open zone sensor cross-references, and actions to **Verify & create incident** (via existing `trigger_burst_controller` keeping `SUSPECTED` until field confirmation), **Link to existing incident**, **Mark duplicate**, **Reject / Not confirmed**, or **Ask for more details**.
+- **Configurable Settings**: `report_issue_types`, `report_helpline_number`, `report_helpline_text`, `report_rate_limit_per_hour`, and `report_priority_boost_per_link`.
+
+---
+
 ## 🏛️ File Structure
 
 ```
@@ -151,6 +162,7 @@ aquapilot/
 ├── backend/
 │   ├── main.py       # FastAPI application, REST endpoints, auth guards, file serving
 │   ├── maps.py       # Optional real-world Map View router, geocoder proxy, placement math, Gemini helpers
+│   ├── reports.py    # Optional citizen grievance reports router, validation, duplicate check & sync
 │   ├── engine.py     # WNTR/EPANET simulation, split-pipe PDD, Decision Arena
 │   ├── brain.py      # Relative anomaly detection, blind localisation, priority scoring
 │   ├── store.py      # SQLite database (WAL mode), users, networks, incidents
@@ -160,8 +172,10 @@ aquapilot/
 │   ├── login.html    # Unified responsive staff login (web + phone, role tile security)
 │   ├── console.html  # Control room digital twin console (Native SVG renderer, Decision Arena)
 │   ├── engineer.html # Mobile-first field engineer PWA (siren alerts, 7-step stepper, SVG field map)
+│   ├── report.html   # Single-screen Citizen Water Report portal (VIEWER_GRIEVANCE_MODE=true)
 │   ├── app.js        # Console frontend logic, SVG vector rendering, WebSocket sync, fetch auth
 │   ├── map.js        # Lazy-loaded Leaflet real-world Map View controller (Canvas mode > 2,000 pipes)
+│   ├── report.js     # Citizen portal + lazy Operator/Admin Citizen Reports queue controller
 │   ├── map.css       # Scoped #tab-map styles
 │   ├── style.css     # Accessible municipal CSS design system
 │   ├── sw.js         # Service Worker for offline PWA caching & push
@@ -169,10 +183,11 @@ aquapilot/
 ├── data/
 │   ├── networks/     # Built-in EPANET library (Net1.inp, Net2.inp, Net3_valves.inp)
 │   ├── uploads/      # User-uploaded .inp networks (generated safe filenames)
-│   ├── photos/       # Field engineer evidence uploads
+│   ├── photos/       # Field engineer & citizen report photo uploads
 │   └── scenarios.json# Pre-computed network scenarios
 ├── test_e2e_clickthrough.py # Playwright automated click-through test suite
 ├── test_map_layer.py        # Optional real-world Map View verification suite
+├── test_viewer_reports.py   # Citizen Reports verification, privacy, WS & E2E test suite
 ├── requirements.txt  # Python package dependencies (pinned)
 └── README.md         # Plain-English technical documentation
 ```

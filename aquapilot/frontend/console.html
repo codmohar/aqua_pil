@@ -647,6 +647,26 @@ Does NOT load heavy front-end frameworks like React or build pipelines.
       <div class="incidents-container" id="incidentsQueueList">
         <!-- Rendered dynamically by app.js -->
       </div>
+
+      <!-- Optional Citizen Reports Queue Entry (VIEWER_GRIEVANCE_MODE=true, lazy-loaded for Operator/Admin only) -->
+      <div id="citizenReportsPanel" class="hidden" style="margin-top: 24px;"></div>
+      <script>
+        (function() {
+          try {
+            var raw = localStorage.getItem('aquapilot_user') || sessionStorage.getItem('aquapilot_user');
+            var u = raw ? JSON.parse(raw) : null;
+            if (u && (u.role === 'Operator' || u.role === 'Admin')) {
+              fetch('/api/reports/config').then(function(r) { return r.ok ? r.json() : null; }).then(function(c) {
+                if (c && c.enabled) {
+                  var s = document.createElement('script');
+                  s.src = '/static/report.js?v=20261201b';
+                  document.body.appendChild(s);
+                }
+              }).catch(function() {});
+            }
+          } catch (e) {}
+        })();
+      </script>
     </section>
 
     <!-- TAB 4: ENGINEER FIELD APP (Phase 6) -->
