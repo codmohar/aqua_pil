@@ -8,3 +8,5 @@ temp.bin
 temp.inp
 temp.rpt
 .DS_Store
+.env
+aquapilot/.env
