@@ -324,8 +324,30 @@ class TestOptionalMapLayer(unittest.TestCase):
                     await page.wait_for_url(f"{base_on}/console", timeout=6000)
 
                     await page.wait_for_selector("#mapTabBtn:not(.hidden)", timeout=5000)
+                    # Verify Map view tab sits right after Digital Twin & Baseline
+                    is_after_twin = await page.evaluate("""() => {
+                        const twin = document.querySelector('.tab-btn[data-tab="twin"]');
+                        return twin && twin.nextElementSibling && twin.nextElementSibling.id === 'mapTabBtn';
+                    }""")
+                    self.assertTrue(is_after_twin, "Map view tab should immediately follow Digital Twin tab")
+
                     await page.click("#mapTabBtn")
                     await page.wait_for_selector("#mapLeafletCanvas.leaflet-container", timeout=12000)
+
+                    # Verify streamlined Digital-Twin-style burst simulation on Map view
+                    await page.click("#mapFitHereBtn")
+                    await page.wait_for_function(
+                        "() => document.getElementById('mapBurstPipeSelect')?.options?.length > 1 || document.getElementById('mapBurstPipeSelect')?.value !== ''",
+                        timeout=8000
+                    )
+                    await page.click("#mapTriggerBurstBtn")
+                    await page.wait_for_selector("#mapLiveBurstBanner:not(.hidden)", timeout=10000)
+                    await page.wait_for_selector("#mapLeafletCanvas .aquapilot-burst-beacon", timeout=8000)
+                    await page.click("#mapResetBurstBtn")
+                    await page.wait_for_function(
+                        "() => document.getElementById('mapLiveBurstBanner')?.classList?.contains('hidden')",
+                        timeout=8000
+                    )
 
                     clickable = await page.evaluate("""() => {
                         const sels = ['#demoModeBtn', '#authBtn', '#switchNetBtn', '#themeToggleBtn', '.tab-btn[data-tab="twin"]', '.tab-btn[data-tab="arena"]'];

@@ -267,6 +267,8 @@
     const discEl = document.getElementById('mapApproxDisclaimer');
     const infoBadge = document.getElementById('mapPlacementInfoBadge');
     const editControls = document.getElementById('mapPlacementEditControls');
+    const quickEditBtns = document.getElementById('mapQuickEditBtns');
+    const burstCtrl = document.getElementById('mapBurstController');
     const readOnlyNote = document.getElementById('mapPlacementReadOnlyNote');
     const scaleSlider = document.getElementById('mapScaleSlider');
     const scaleVal = document.getElementById('mapScaleVal');
@@ -276,26 +278,26 @@
     const isDirect = mapState.mode === 'wgs84_direct';
     if (discEl) {
       discEl.classList.toggle('wgs84-exact', isDirect);
-      discEl.innerHTML = isDirect
-        ? `<span>✅ Native WGS84 coordinates detected — placed directly without scaling.</span>`
-        : `<span>⚠️ <strong>${APPROX_DISCLAIMER}</strong></span>`;
+      discEl.textContent = isDirect
+        ? '✅ WGS84 Direct'
+        : `⚠️ ${APPROX_DISCLAIMER}`;
     }
 
     if (infoBadge) {
-      const savedTxt = mapState.placement?.saved
-        ? `Saved (${mapState.placement.created_by || 'Admin'})`
-        : (mapState.draftBbox ? 'Draft (unsaved)' : 'Needs area placement');
-      infoBadge.textContent = `${mapState.networkName || mapState.networkId || 'Active Network'} • v${mapState.networkVersion} • ${savedTxt}`;
+      const savedTxt = mapState.placement?.saved ? 'Saved' : (mapState.draftBbox ? 'Draft' : 'Unplaced');
+      infoBadge.textContent = `${mapState.networkName || mapState.networkId || 'Network'} v${mapState.networkVersion} • ${savedTxt}`;
     }
 
     const canEdit = Boolean(mapState.config?.can_edit) && !isDirect;
     if (editControls) editControls.classList.toggle('hidden', !canEdit);
+    if (quickEditBtns) quickEditBtns.classList.toggle('hidden', !canEdit);
+    if (burstCtrl) burstCtrl.classList.toggle('hidden', !Boolean(mapState.config?.can_edit));
     if (readOnlyNote) {
       if (isDirect) {
         readOnlyNote.textContent = 'WGS84 direct coordinates';
         readOnlyNote.classList.remove('hidden');
       } else if (!mapState.config?.can_edit) {
-        readOnlyNote.textContent = '🔒 Read-only placement (Admin/Operator can adjust)';
+        readOnlyNote.textContent = '🔒 Read-only view';
         readOnlyNote.classList.remove('hidden');
       } else {
         readOnlyNote.classList.add('hidden');
@@ -548,9 +550,16 @@
 
   function showSelectionDetails(props) {
     const card = document.getElementById('mapSelectionDetails');
-    if (!card || !props) return;
-    card.classList.remove('hidden');
-    card.innerHTML = buildFeaturePopupHtml(props);
+    if (card && props) {
+      card.classList.remove('hidden');
+      card.innerHTML = buildFeaturePopupHtml(props);
+    }
+    if (props && (props.feature_type === 'pipe' || props.start)) {
+      const sel = document.getElementById('mapBurstPipeSelect');
+      if (sel && Array.from(sel.options).some((o) => o.value === String(props.id))) {
+        sel.value = String(props.id);
+      }
+    }
   }
 
   function getPipeWeight(diameterMm) {
@@ -682,6 +691,7 @@
 
     // 1. Pipes in chunked animation frames (with white halo contrast)
     const pipes = layers.pipes?.features || [];
+    populateBurstPipeDropdown(pipes);
     const chunkSize = 350;
     for (let i = 0; i < pipes.length; i += chunkSize) {
       if (gen !== mapState.drawGeneration) return;
@@ -861,6 +871,135 @@
 
   // --- Phase 5: Live Burst Pulsing, Polling & Engineer Focused View ---
 
+  function populateBurstPipeDropdown(pipeFeatures) {
+    const sel = document.getElementById('mapBurstPipeSelect');
+    if (!sel) return;
+    const prev = sel.value;
+    const onlyPipes = (pipeFeatures || []).filter((f) => (f.properties?.feature_type || 'pipe') === 'pipe');
+    if (onlyPipes.length === 0) {
+      sel.innerHTML = '<option value="">Place network first...</option>';
+      return;
+    }
+    sel.innerHTML = onlyPipes.map((f) => {
+      const p = f.properties || {};
+      return `<option value="${escapeHtml(p.id)}">Pipe ${escapeHtml(p.id)} (${p.diameter_mm} mm • ${p.length_m} m)</option>`;
+    }).join('');
+    if (prev && onlyPipes.some((f) => String(f.properties?.id) === prev)) {
+      sel.value = prev;
+    }
+  }
+
+  async function executeMapBurstTrigger(mode = 'click') {
+    if (!mapState.config?.can_edit) return;
+    const pipeSel = document.getElementById('mapBurstPipeSelect');
+    const sevSel = document.getElementById('mapBurstSeveritySelect');
+    const trigBtn = document.getElementById('mapTriggerBurstBtn');
+    const randBtn = document.getElementById('mapRandomBurstBtn');
+
+    const pipeId = pipeSel ? pipeSel.value : null;
+    if (mode === 'click' && !pipeId) {
+      setStatus('Select or click a pipe on the map first.', 'warning');
+      return;
+    }
+
+    const coeff = sevSel ? (parseFloat(sevSel.value) || 0.035) : 0.035;
+    const sizeName = sevSel?.selectedOptions?.[0]?.getAttribute('data-size') || 'large';
+
+    if (trigBtn) trigBtn.disabled = true;
+    if (randBtn) randBtn.disabled = true;
+    setStatus('Simulating pipe burst in EPANET...', 'info');
+
+    try {
+      const res = await fetch('/api/simulation/burst/trigger', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode,
+          pipe_id: mode === 'random' ? null : pipeId,
+          leak_coeff: coeff,
+          leak_size: sizeName
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Burst trigger failed');
+
+      const primePipe = data.primary_injected_pipe;
+      if (pipeSel && primePipe) pipeSel.value = primePipe;
+
+      // Sync shared Digital Twin globals & global emergency banner seamlessly
+      try {
+        if (typeof state !== 'undefined') {
+          state.currentBurst = data;
+          state.arenaTarget = {
+            incident_id: data.incident_id,
+            pipe_id: primePipe,
+            leak_coeff: data.leak_coeff || coeff,
+            leak_flow_lps: data.leak_flow_lps
+          };
+          state.arenaResults = null;
+          state.arenaComputedKey = null;
+        }
+        const banner = document.getElementById('alertBanner');
+        const alertTitle = document.getElementById('alertTitle');
+        const alertSummary = document.getElementById('alertSummary');
+        if (banner) banner.classList.remove('hidden');
+        if (alertTitle) alertTitle.textContent = `🚨 SUSPECTED BURST — PIPE ${primePipe} AREA`;
+        if (alertSummary && data.priority) {
+          alertSummary.textContent = `Flow loss: ${data.leak_flow_lps} L/s. Priority: ${data.priority.level} (${data.priority.score}/100)`;
+        }
+        const headerPill = document.getElementById('headerStatusPill');
+        const headerText = document.getElementById('headerStatusText');
+        const headerIcon = document.getElementById('headerStatusIcon');
+        if (headerPill) headerPill.className = 'system-status-pill status-red';
+        if (headerText) headerText.textContent = `Suspected Burst — Leak Flow: ${data.leak_flow_lps} L/s`;
+        if (headerIcon) headerIcon.textContent = '🚨';
+        if (typeof window.playEmergencySiren === 'function') window.playEmergencySiren();
+        if (typeof window.highlightPipeBurst === 'function' && primePipe) window.highlightPipeBurst(primePipe);
+        if (typeof window.loadIncidentsQueue === 'function') window.loadIncidentsQueue();
+      } catch (_) {}
+
+      if (primePipe) mapState.burstPipeSet.add(String(primePipe));
+      (data.ground_truth_pipes || []).forEach((gp) => mapState.burstPipeSet.add(String(gp)));
+      applyLiveAlertVisuals([{
+        id: data.incident_id,
+        status: 'DETECTED',
+        priority: data.priority?.level || 'HIGH',
+        suspected_pipe_id: primePipe
+      }], false);
+      if (primePipe) focusPipeById(primePipe);
+      setStatus(`Burst active on Pipe ${primePipe} (${data.leak_flow_lps} L/s). Click "View Action Plan" to isolate.`, 'warning');
+    } catch (err) {
+      setStatus(err.message || 'Failed to trigger burst.', 'error');
+    } finally {
+      if (trigBtn) trigBtn.disabled = false;
+      if (randBtn) randBtn.disabled = false;
+    }
+  }
+
+  async function resetMapBurst() {
+    try {
+      if (typeof window.resetSimulationToBaseline === 'function') {
+        await window.resetSimulationToBaseline();
+      } else {
+        await fetch('/api/simulation/reset', { method: 'POST' });
+        const banner = document.getElementById('alertBanner');
+        if (banner) banner.classList.add('hidden');
+        const headerPill = document.getElementById('headerStatusPill');
+        const headerText = document.getElementById('headerStatusText');
+        const headerIcon = document.getElementById('headerStatusIcon');
+        if (headerPill) headerPill.className = 'system-status-pill status-green';
+        if (headerText) headerText.textContent = 'System Normal — All Pipes Pressurised';
+        if (headerIcon) headerIcon.textContent = '🟢';
+      }
+      mapState.burstPipeSet.clear();
+      mapState.suspectedPipeSet.clear();
+      applyLiveAlertVisuals([], false);
+      setStatus('Reset to normal baseline.', 'info');
+    } catch (err) {
+      setStatus(`Reset error: ${err.message}`, 'warning');
+    }
+  }
+
   function updateEngineerAndAlertBanners(activeIncidents = []) {
     const burstBar = document.getElementById('mapLiveBurstBanner');
     if (burstBar) {
@@ -868,16 +1007,27 @@
       if (alertIds.length > 0) {
         const firstId = alertIds[0];
         const incSummary = activeIncidents.length > 0
-          ? ` • ${escapeHtml(activeIncidents[0].status || 'ACTIVE')} (Priority: ${escapeHtml(activeIncidents[0].priority || 'HIGH')})`
+          ? ` • ${escapeHtml(activeIncidents[0].status || 'ACTIVE')} (${escapeHtml(activeIncidents[0].priority || 'HIGH')})`
           : '';
         burstBar.innerHTML = `
-          <span>🚨 <strong>LIVE BURST / ALERT:</strong> Pipe <code>${escapeHtml(alertIds.join(', '))}</code>${incSummary}</span>
-          <button type="button" id="mapLocateBurstBtn" class="btn btn-danger btn-xs">🎯 Locate Burst</button>
+          <span>🚨 <strong>BURST:</strong> Pipe <code>${escapeHtml(alertIds.join(', '))}</code>${incSummary}</span>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <button type="button" id="mapLocateBurstBtn" class="btn btn-outline btn-xs">🎯 Locate</button>
+            <button type="button" id="mapViewPlanBtn" class="btn btn-danger btn-xs">⚖️ View Action Plan</button>
+          </div>
         `;
         burstBar.classList.remove('hidden');
         const locBtn = document.getElementById('mapLocateBurstBtn');
-        if (locBtn) {
-          locBtn.addEventListener('click', () => focusPipeById(firstId));
+        if (locBtn) locBtn.addEventListener('click', () => focusPipeById(firstId));
+        const planBtn = document.getElementById('mapViewPlanBtn');
+        if (planBtn) {
+          planBtn.addEventListener('click', () => {
+            if (typeof window.viewActionPlan === 'function') {
+              window.viewActionPlan();
+            } else if (typeof window.switchTab === 'function') {
+              window.switchTab('arena');
+            }
+          });
         }
       } else {
         burstBar.classList.add('hidden');
@@ -1945,6 +2095,21 @@
     }
     if (aiExplainBtn) aiExplainBtn.addEventListener('click', runAiExplainPlacement);
 
+    const toolsToggleBtn = document.getElementById('mapToolsToggleBtn');
+    const toolsDrawer = document.getElementById('mapToolsDrawer');
+    if (toolsToggleBtn && toolsDrawer) {
+      toolsToggleBtn.addEventListener('click', () => {
+        toolsDrawer.classList.toggle('hidden');
+      });
+    }
+
+    const trigBurstBtn = document.getElementById('mapTriggerBurstBtn');
+    const randBurstBtn = document.getElementById('mapRandomBurstBtn');
+    const resetBurstBtn = document.getElementById('mapResetBurstBtn');
+    if (trigBurstBtn) trigBurstBtn.addEventListener('click', () => executeMapBurstTrigger('click'));
+    if (randBurstBtn) randBurstBtn.addEventListener('click', () => executeMapBurstTrigger('random'));
+    if (resetBurstBtn) resetBurstBtn.addEventListener('click', resetMapBurst);
+
     window.addEventListener('online', () => setOfflineTileWarning(false));
     window.addEventListener('offline', () => setOfflineTileWarning(true, '⚠️ Map tiles need internet'));
   }
@@ -1986,115 +2151,127 @@
       root.innerHTML = `
         <div class="aquapilot-map-panel">
           <div class="aquapilot-map-header">
-            <div>
-              <h3 style="margin:0;">🌍 Real-World Map View</h3>
-              <p class="text-xs text-muted" style="margin:3px 0 0 0;">
-                Place the active pipeline network onto any area, inspect live pipes/sensors/valves, or toggle zones.
-              </p>
+            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+              <h3 style="margin:0;">🌍 Real-World Map</h3>
+              <span id="mapApproxDisclaimer" class="aquapilot-map-disclaimer" style="margin:0; padding:3px 9px; font-size:0.75rem;">⚠️ ${APPROX_DISCLAIMER}</span>
             </div>
             <div class="aquapilot-map-badges">
               <span id="mapTileOfflineBadge" class="badge badge-warning hidden">⚠️ Map tiles need internet</span>
               <span id="mapRenderModeBadge" class="badge badge-subtle">Ready</span>
-              <span id="mapPlacementInfoBadge" class="badge badge-outline">Loading network...</span>
+              <span id="mapPlacementInfoBadge" class="badge badge-outline">Loading...</span>
+              <span id="mapPlacementReadOnlyNote" class="text-xs text-muted hidden"></span>
             </div>
           </div>
 
-          <!-- Approximate Placement Disclaimer -->
-          <div id="mapApproxDisclaimer" class="aquapilot-map-disclaimer">
-            <span>⚠️ <strong>${APPROX_DISCLAIMER}</strong></span>
-          </div>
-
-          <!-- Area Search & Map Transparency Bar -->
+          <!-- Streamlined Main Bar -->
           <div class="aquapilot-map-toolbar">
             <div class="aquapilot-map-search-group">
-              <input type="text" id="mapSearchInput" class="input-text" placeholder="Search municipal area, ward, district, or city...">
-              <button type="button" id="mapSearchBtn" class="btn btn-primary btn-sm">🔍 Search Area</button>
-              <button type="button" id="mapAiDescribeToggleBtn" class="btn btn-outline btn-sm ${config?.gemini_available ? '' : 'hidden'}">✨ Describe my area in words</button>
-              <button type="button" id="mapAiExplainBtn" class="btn btn-outline btn-sm ${config?.gemini_available ? '' : 'hidden'}">✨ Explain this placement</button>
+              <input type="text" id="mapSearchInput" class="input-text input-sm" placeholder="Search area or city...">
+              <button type="button" id="mapSearchBtn" class="btn btn-primary btn-sm">🔍 Search</button>
+              <button type="button" id="mapAiDescribeToggleBtn" class="btn btn-outline btn-sm ${config?.gemini_available ? '' : 'hidden'}">✨ AI</button>
+              <button type="button" id="mapAiExplainBtn" class="btn btn-outline btn-sm ${config?.gemini_available ? '' : 'hidden'}">✨ Explain</button>
             </div>
 
             <div class="aquapilot-map-controls-group">
-              <label class="text-xs font-bold" for="mapBasemapSelect">Basemap:</label>
-              <select id="mapBasemapSelect" class="form-select input-sm">
+              <select id="mapBasemapSelect" class="form-select input-sm" title="Basemap style">
                 <option value="streets">Streets</option>
                 <option value="light">Light</option>
               </select>
 
-              <label class="text-xs font-bold" for="mapTileOpacity">Map Opacity: <span id="mapTileOpacityVal">${defaultPct}%</span></label>
-              <input type="range" id="mapTileOpacity" min="0" max="100" value="${defaultPct}" style="width:90px;">
-
-              <label class="text-xs font-bold" for="mapPipeOpacity">Pipe Opacity: <span id="mapPipeOpacityVal">90%</span></label>
-              <input type="range" id="mapPipeOpacity" min="15" max="100" value="90" style="width:90px;">
+              <label class="text-xs font-bold" for="mapTileOpacity">Map: <span id="mapTileOpacityVal">${defaultPct}%</span></label>
+              <input type="range" id="mapTileOpacity" min="0" max="100" value="${defaultPct}" style="width:78px;">
 
               <button type="button" id="mapToggleHideBtn" class="btn btn-outline btn-sm">🙈 Hide map</button>
-            </div>
-          </div>
 
-          <!-- Placement Fine-Tune & Save Toolbar -->
-          <div class="aquapilot-placement-bar">
-            <div id="mapPlacementEditControls" class="aquapilot-placement-controls">
-              <button type="button" id="mapFitHereBtn" class="btn btn-outline btn-sm">📐 Fit Here</button>
-              <button type="button" id="mapDrawBoxBtn" class="btn btn-outline btn-sm">✏️ Draw Box</button>
-
-              <label class="aquapilot-slider-pair" for="mapScaleSlider">
-                Scale: <span id="mapScaleVal">1.00x</span>
-                <input type="range" id="mapScaleSlider" min="25" max="300" value="100" style="width:80px;">
-              </label>
-
-              <label class="aquapilot-slider-pair" for="mapRotationSlider">
-                Rotate: <span id="mapRotationVal">0°</span>
-                <input type="range" id="mapRotationSlider" min="-180" max="180" value="0" style="width:80px;">
-              </label>
-
-              <button type="button" id="mapPlacementResetBtn" class="btn btn-outline btn-sm">↺ Reset</button>
-              <button type="button" id="mapTwoPointToggleBtn" class="btn btn-outline btn-sm">📌 Two-Point Anchor</button>
-              <span id="mapEpsgControlGroup" class="aquapilot-epsg-inline ${config?.epsg_available ? '' : 'hidden'}">
-                <input type="text" id="mapEpsgInput" class="input-text input-sm" placeholder="EPSG e.g. 32643" style="width:105px;">
-                <button type="button" id="mapEpsgApplyBtn" class="btn btn-outline btn-sm">🌐 Apply EPSG</button>
+              <span id="mapQuickEditBtns" class="aquapilot-epsg-inline">
+                <button type="button" id="mapFitHereBtn" class="btn btn-outline btn-sm">📐 Fit</button>
+                <button type="button" id="mapSavePlacementBtn" class="btn btn-primary btn-sm">💾 Save</button>
               </span>
-              <button type="button" id="mapSavePlacementBtn" class="btn btn-primary btn-sm">💾 Save Placement</button>
+
+              <button type="button" id="mapZoomNetworkBtn" class="btn btn-outline btn-sm" title="Zoom to placed network">🎯</button>
+              <button type="button" id="mapToolsToggleBtn" class="btn btn-outline btn-sm">⚙️ Tools</button>
             </div>
-            <span id="mapPlacementReadOnlyNote" class="text-xs text-muted hidden"></span>
           </div>
 
-          <!-- Phase 7: Two-Point Similarity Anchor Wizard -->
-          <div id="mapTwoPointPanel" class="aquapilot-advanced-place hidden">
+          <!-- Digital-Twin-Style Burst Simulation Bar (Admin / Operator) -->
+          <div id="mapBurstController" class="aquapilot-burst-controller ${config?.can_edit ? '' : 'hidden'}">
             <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
-              <strong>📌 Two-Point Anchor:</strong>
-              <span>Node 1:</span>
-              <select id="mapAnchorNode1" class="form-select input-sm" style="max-width:140px;"></select>
-              <button type="button" id="mapAnchorPick1Btn" class="btn btn-outline btn-xs">Pick on Map (1)</button>
-              <span id="mapAnchorPt1Lbl" class="text-muted">Not set</span>
-              <span>• Node 2:</span>
-              <select id="mapAnchorNode2" class="form-select input-sm" style="max-width:140px;"></select>
-              <button type="button" id="mapAnchorPick2Btn" class="btn btn-outline btn-xs">Pick on Map (2)</button>
-              <span id="mapAnchorPt2Lbl" class="text-muted">Not set</span>
+              <strong class="text-xs">💥 Burst Simulation:</strong>
+              <select id="mapBurstPipeSelect" class="form-select input-sm" style="min-width:190px;">
+                <option value="">Select or click pipe on map...</option>
+              </select>
+              <select id="mapBurstSeveritySelect" class="form-select input-sm">
+                <option value="0.015" data-size="small">Small (0.015)</option>
+                <option value="0.025" data-size="medium">Medium (0.025)</option>
+                <option value="0.035" data-size="large" selected>Large (0.035)</option>
+              </select>
+              <button type="button" id="mapTriggerBurstBtn" class="btn btn-danger btn-sm">💥 Trigger Burst</button>
+              <button type="button" id="mapRandomBurstBtn" class="btn btn-outline btn-sm">🎲 Random</button>
+              <button type="button" id="mapResetBurstBtn" class="btn btn-outline btn-sm">🔄 Reset</button>
             </div>
-            <button type="button" id="mapAnchorApplyBtn" class="btn btn-primary btn-xs">✅ Apply & Save 2-Point</button>
           </div>
 
-          <!-- Phase 4: Layers Toggle & Feature Search Bar -->
-          <div class="aquapilot-layers-bar">
-            <div class="aquapilot-layer-toggles">
-              <label><input type="checkbox" id="mapTogglePipes" checked> Pipes</label>
-              <label><input type="checkbox" id="mapToggleJunctions" checked> Junctions (zoom ≥14)</label>
-              <label><input type="checkbox" id="mapToggleSources" checked> Tanks/Pumps</label>
-              <label><input type="checkbox" id="mapToggleValves" checked> Valves</label>
-              <label><input type="checkbox" id="mapToggleSensors" checked> Sensors</label>
-              <label><input type="checkbox" id="mapToggleFacilities" checked> Facilities</label>
-              <label><input type="checkbox" id="mapToggleZones"> Zone Colours</label>
+          <!-- Collapsible Advanced Alignment, Layers & Search Drawer -->
+          <div id="mapToolsDrawer" class="aquapilot-tools-drawer hidden">
+            <div class="aquapilot-placement-bar">
+              <div id="mapPlacementEditControls" class="aquapilot-placement-controls">
+                <button type="button" id="mapDrawBoxBtn" class="btn btn-outline btn-sm">✏️ Draw Box</button>
+
+                <label class="aquapilot-slider-pair" for="mapScaleSlider">
+                  Scale: <span id="mapScaleVal">1.00x</span>
+                  <input type="range" id="mapScaleSlider" min="25" max="300" value="100" style="width:75px;">
+                </label>
+
+                <label class="aquapilot-slider-pair" for="mapRotationSlider">
+                  Rotate: <span id="mapRotationVal">0°</span>
+                  <input type="range" id="mapRotationSlider" min="-180" max="180" value="0" style="width:75px;">
+                </label>
+
+                <button type="button" id="mapPlacementResetBtn" class="btn btn-outline btn-sm">↺ Reset</button>
+                <button type="button" id="mapTwoPointToggleBtn" class="btn btn-outline btn-sm">📌 2-Point Anchor</button>
+                <span id="mapEpsgControlGroup" class="aquapilot-epsg-inline ${config?.epsg_available ? '' : 'hidden'}">
+                  <input type="text" id="mapEpsgInput" class="input-text input-sm" placeholder="EPSG" style="width:78px;">
+                  <button type="button" id="mapEpsgApplyBtn" class="btn btn-outline btn-sm">EPSG</button>
+                </span>
+              </div>
             </div>
 
-            <div class="aquapilot-feature-search">
-              <input type="text" id="mapFeatureSearchInput" class="input-text input-sm" placeholder="Find Pipe / Node ID..." style="width:150px;">
-              <button type="button" id="mapFeatureSearchBtn" class="btn btn-outline btn-sm">Find</button>
-              <button type="button" id="mapZoomNetworkBtn" class="btn btn-outline btn-sm">🎯 Zoom to network</button>
-              <button type="button" id="mapResetMapViewBtn" class="btn btn-outline btn-sm">🏠 Reset view</button>
+            <div id="mapTwoPointPanel" class="aquapilot-advanced-place hidden">
+              <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+                <strong>2-Point:</strong>
+                <select id="mapAnchorNode1" class="form-select input-sm" style="max-width:130px;"></select>
+                <button type="button" id="mapAnchorPick1Btn" class="btn btn-outline btn-xs">Pick 1</button>
+                <span id="mapAnchorPt1Lbl" class="text-muted">Not set</span>
+                <select id="mapAnchorNode2" class="form-select input-sm" style="max-width:130px;"></select>
+                <button type="button" id="mapAnchorPick2Btn" class="btn btn-outline btn-xs">Pick 2</button>
+                <span id="mapAnchorPt2Lbl" class="text-muted">Not set</span>
+              </div>
+              <button type="button" id="mapAnchorApplyBtn" class="btn btn-primary btn-xs">✅ Save 2-Point</button>
+            </div>
+
+            <div class="aquapilot-layers-bar">
+              <div class="aquapilot-layer-toggles">
+                <label class="text-xs font-bold" for="mapPipeOpacity">Pipes: <span id="mapPipeOpacityVal">90%</span></label>
+                <input type="range" id="mapPipeOpacity" min="15" max="100" value="90" style="width:70px;">
+                <label><input type="checkbox" id="mapTogglePipes" checked> Pipes</label>
+                <label><input type="checkbox" id="mapToggleJunctions" checked> Junctions</label>
+                <label><input type="checkbox" id="mapToggleSources" checked> Tanks/Pumps</label>
+                <label><input type="checkbox" id="mapToggleValves" checked> Valves</label>
+                <label><input type="checkbox" id="mapToggleSensors" checked> Sensors</label>
+                <label><input type="checkbox" id="mapToggleFacilities" checked> Facilities</label>
+                <label><input type="checkbox" id="mapToggleZones"> Zones</label>
+              </div>
+
+              <div class="aquapilot-feature-search">
+                <input type="text" id="mapFeatureSearchInput" class="input-text input-sm" placeholder="Find ID..." style="width:120px;">
+                <button type="button" id="mapFeatureSearchBtn" class="btn btn-outline btn-sm">Find</button>
+                <button type="button" id="mapResetMapViewBtn" class="btn btn-outline btn-sm">🏠 Reset view</button>
+              </div>
             </div>
           </div>
 
           <div id="mapAiDescribeBox" class="aquapilot-ai-box hidden">
-            <input type="text" id="mapAiSentenceInput" class="input-text" style="flex:1; min-width:240px;" placeholder="Describe your service area, ward, or neighborhood in plain words...">
+            <input type="text" id="mapAiSentenceInput" class="input-text input-sm" style="flex:1; min-width:220px;" placeholder="Describe your area in plain words...">
             <button type="button" id="mapAiConvertBtn" class="btn btn-primary btn-sm">✨ Find Area</button>
           </div>
           <div id="mapAiSummaryCard" class="aquapilot-ai-summary hidden"></div>
@@ -2105,14 +2282,14 @@
           <div id="mapSearchResults" class="aquapilot-map-results hidden"></div>
           <div id="mapStatusBanner" class="aquapilot-map-status hidden"></div>
 
-          <!-- Leaflet Canvas Box (explicit height, strictly bounded z-index) -->
+          <!-- Leaflet Map Canvas -->
           <div id="mapLeafletCanvas" class="aquapilot-map-canvas-box"></div>
 
-          <!-- Selected Pipe/Node Details Panel -->
+          <!-- Selected Pipe/Node Details Card -->
           <div id="mapSelectionDetails" class="aquapilot-selection-card hidden"></div>
 
           <div id="mapAttributionBar" class="aquapilot-map-footer text-xs text-muted">
-            Basemap Attribution: ${config?.attribution || '&copy; OpenStreetMap contributors'}
+            ${config?.attribution || '&copy; OpenStreetMap contributors'}
           </div>
         </div>
       `;

@@ -114,6 +114,9 @@ Does NOT load heavy front-end frameworks like React or build pipelines.
     <button class="tab-btn active" data-tab="twin" onclick="switchTab('twin')">
       🗺️ <span data-i18n="tab_twin">Digital Twin & Baseline</span>
     </button>
+    <button class="tab-btn hidden" id="mapTabBtn" data-tab="map" onclick="switchTab('map')">
+      🌍 <span>Map view</span>
+    </button>
     <button class="tab-btn" data-tab="arena" onclick="switchTab('arena')">
       ⚖️ <span data-i18n="tab_arena">Decision Arena</span>
     </button>
@@ -134,9 +137,6 @@ Does NOT load heavy front-end frameworks like React or build pipelines.
     </button>
     <button class="tab-btn hidden" id="adminTabBtn" data-tab="admin" onclick="switchTab('admin')">
       ⚙️ <span>Admin & Users</span>
-    </button>
-    <button class="tab-btn hidden" id="mapTabBtn" data-tab="map" onclick="switchTab('map')">
-      🌍 <span>Map view</span>
     </button>
   </nav>
 
