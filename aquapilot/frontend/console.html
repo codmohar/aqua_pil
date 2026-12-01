@@ -14,6 +14,19 @@ Does NOT load heavy front-end frameworks like React or build pipelines.
   <link rel="stylesheet" href="/static/style.css?v=20261201c">
   <!-- Chart.js with fallback -->
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script>
+    (function() {
+      try {
+        var raw = localStorage.getItem('aquapilot_user') || sessionStorage.getItem('aquapilot_user');
+        var u = raw ? JSON.parse(raw) : null;
+        if (u && u.role === 'Viewer') {
+          fetch('/api/auth/config').then(function(r) { return r.ok ? r.json() : null; }).then(function(c) {
+            if (c && c.viewer_grievance_mode) window.location.replace('/report');
+          }).catch(function() {});
+        }
+      } catch (e) {}
+    })();
+  </script>
 </head>
 <body class="light-mode">
   <!-- Top Navigation Bar -->

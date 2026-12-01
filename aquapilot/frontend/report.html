@@ -4,11 +4,485 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>AquaPilot — Citizen Water Report</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    :root {
+      --bg: #f1f5f9;
+      --surface: #ffffff;
+      --border: #cbd5e1;
+      --border-soft: #e2e8f0;
+      --text: #0f172a;
+      --muted: #475569;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --ok-bg: #dcfce7;
+      --ok-fg: #166534;
+      --warn-bg: #fef3c7;
+      --warn-fg: #92400e;
+      --err-bg: #fee2e2;
+      --err-fg: #991b1b;
+      --info-bg: #dbeafe;
+      --info-fg: #1e40af;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.45;
+      overflow-x: hidden;
+    }
+    .hidden { display: none !important; }
+    .portal-header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border-soft);
+      padding: 12px 16px;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .portal-header-inner {
+      max-width: 960px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .brand-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .brand-mark {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: #eff6ff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 20px;
+      flex-shrink: 0;
+    }
+    .brand-title {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .brand-sub {
+      margin: 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .user-chip {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--muted);
+      padding: 4px 8px;
+      background: var(--bg);
+      border-radius: 999px;
+      max-width: 150px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    select, input[type="text"], input[type="tel"], textarea, button {
+      font-family: inherit;
+      font-size: 15px;
+    }
+    .lang-select {
+      min-height: 44px;
+      padding: 6px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      color: var(--text);
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 44px;
+      padding: 10px 16px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--primary);
+      color: #ffffff;
+      width: 100%;
+      min-height: 48px;
+      font-size: 16px;
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+      border-color: var(--border);
+    }
+    .btn-secondary:hover:not(:disabled) { background: var(--bg); }
+    .btn-sm {
+      min-height: 44px;
+      padding: 8px 12px;
+      font-size: 14px;
+    }
+    .portal-main {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 14px 12px 36px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .advisory-bar {
+      background: var(--info-bg);
+      color: var(--info-fg);
+      border: 1px solid #bfdbfe;
+      border-radius: 12px;
+      padding: 12px 14px;
+      font-size: 14px;
+      font-weight: 500;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      border-radius: 14px;
+      padding: 16px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+    }
+    .card-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+    .card-title {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 700;
+    }
+    .form-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .field-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .field-label {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .field-hint {
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .input-ctrl {
+      width: 100%;
+      min-height: 44px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: #ffffff;
+      color: var(--text);
+    }
+    textarea.input-ctrl {
+      min-height: 88px;
+      resize: vertical;
+    }
+    .severity-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+    .sev-btn {
+      min-height: 46px;
+      border-radius: 10px;
+      border: 1.5px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .sev-btn.active {
+      background: #eff6ff;
+      border-color: var(--primary);
+      color: var(--primary);
+    }
+    .action-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .map-pin-box {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px;
+      background: #f8fafc;
+    }
+    #viewerGeomCanvas {
+      width: 100%;
+      height: 220px;
+      display: block;
+      background: #ffffff;
+      border: 1px solid var(--border-soft);
+      border-radius: 8px;
+      cursor: crosshair;
+      touch-action: manipulation;
+    }
+    .alert-box {
+      padding: 12px 14px;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 500;
+    }
+    .alert-ok { background: var(--ok-bg); color: var(--ok-fg); }
+    .alert-err { background: var(--err-bg); color: var(--err-fg); }
+    .alert-warn { background: var(--warn-bg); color: var(--warn-fg); }
+    .photo-preview {
+      max-width: 100%;
+      max-height: 180px;
+      border-radius: 10px;
+      border: 1px solid var(--border-soft);
+      margin-top: 6px;
+      display: block;
+    }
+    .reports-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .report-item {
+      border: 1px solid var(--border-soft);
+      border-radius: 12px;
+      padding: 12px;
+      background: #ffffff;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .report-item-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .status-pill {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      background: var(--info-bg);
+      color: var(--info-fg);
+    }
+    .status-pill.resolved { background: var(--ok-bg); color: var(--ok-fg); }
+    .status-pill.warn { background: var(--warn-bg); color: var(--warn-fg); }
+    .status-pill.rejected { background: var(--err-bg); color: var(--err-fg); }
+    .updates-list {
+      margin: 4px 0 0;
+      padding-left: 18px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .helpline-card {
+      background: #fffbeb;
+      border-color: #fde68a;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .helpline-number {
+      font-size: 18px;
+      font-weight: 700;
+      color: #92400e;
+      text-decoration: none;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: #fef3c7;
+      border: 1px solid #fcd34d;
+      min-height: 44px;
+      display: inline-flex;
+      align-items: center;
+    }
+    @media (min-width: 820px) {
+      .portal-grid {
+        display: grid;
+        grid-template-columns: 1.05fr 0.95fr;
+        gap: 16px;
+        align-items: start;
+      }
+    }
+  </style>
 </head>
-<body>
-  <main id="citizenReportApp">
-    <p>Loading citizen report portal...</p>
+<body id="viewerReportPortal">
+  <header class="portal-header">
+    <div class="portal-header-inner">
+      <div class="brand-row">
+        <div class="brand-mark" aria-hidden="true">💧</div>
+        <div>
+          <h1 class="brand-title" data-i18n="portal_title">AquaPilot — Water Helpdesk</h1>
+          <p class="brand-sub" data-i18n="portal_sub">Report a water leak or supply issue</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <span id="citizenDisplayName" class="user-chip">Citizen</span>
+        <select id="reportLangSelect" class="lang-select" aria-label="Language">
+          <option value="en">English</option>
+          <option value="hi">हिन्दी</option>
+          <option value="kn">ಕನ್ನಡ</option>
+        </select>
+        <button type="button" id="citizenLogoutBtn" class="btn btn-secondary btn-sm" data-i18n="sign_out">Sign Out</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="portal-main">
+    <div id="citizenAdvisoryNotice" class="advisory-bar" data-i18n="advisory_text">
+      We will check your report. It is not confirmed until our crew verifies it.
+    </div>
+
+    <div id="globalPortalError" class="alert-box alert-err hidden"></div>
+
+    <div class="portal-grid">
+      <!-- Part 1: Report a problem -->
+      <section id="reportFormCard" class="card" aria-labelledby="reportFormHeading">
+        <div class="card-title-row">
+          <h2 id="reportFormHeading" class="card-title" data-i18n="sec_report_title">Report a problem</h2>
+        </div>
+
+        <form id="citizenReportForm" class="form-grid" novalidate>
+          <div class="field-group">
+            <label class="field-label" for="reportIssueType" data-i18n="lbl_what_happened">What happened?</label>
+            <select id="reportIssueType" class="input-ctrl" required></select>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="reportZone" data-i18n="lbl_zone">Area / Zone</label>
+            <select id="reportZone" class="input-ctrl" required></select>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="reportLandmark" data-i18n="lbl_landmark">Landmark or street address</label>
+            <input id="reportLandmark" type="text" class="input-ctrl" maxlength="200" required placeholder="e.g. Near primary school gate">
+          </div>
+
+          <div class="field-group">
+            <span class="field-label" data-i18n="lbl_how_serious">How serious is it?</span>
+            <input type="hidden" id="reportSeverity" value="Medium">
+            <div class="severity-row" role="group" aria-label="Severity">
+              <button type="button" class="sev-btn" data-sev="Small" data-i18n="sev_small">Small</button>
+              <button type="button" class="sev-btn active" data-sev="Medium" data-i18n="sev_medium">Medium</button>
+              <button type="button" class="sev-btn" data-sev="Large" data-i18n="sev_large">Large</button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <div class="action-row">
+              <button type="button" id="toggleMapPinBtn" class="btn btn-secondary btn-sm" data-i18n="btn_mark_map">Mark on map (optional)</button>
+              <button type="button" id="useLocationBtn" class="btn btn-secondary btn-sm" data-i18n="btn_use_location">Use my location (optional)</button>
+            </div>
+            <p class="field-hint" data-i18n="gps_consent_note">Optional location permission: coordinates are shared only with the utility crew reviewing your report.</p>
+            <div id="locationStatusText" class="field-hint hidden"></div>
+
+            <div id="mapPinContainer" class="map-pin-box hidden">
+              <div class="action-row" style="justify-content: space-between; margin-bottom: 6px;">
+                <span class="field-hint" data-i18n="map_tap_hint">Tap the street map near the problem:</span>
+                <button type="button" id="clearPinBtn" class="btn btn-secondary btn-sm" style="min-height: 36px; padding: 4px 10px;" data-i18n="btn_clear_pin">Clear pin</button>
+              </div>
+              <canvas id="viewerGeomCanvas" width="460" height="220"></canvas>
+              <div id="pinStatusText" class="field-hint" style="margin-top: 6px;"></div>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <div class="action-row" style="justify-content: space-between;">
+              <label class="field-label" for="reportDescription" data-i18n="lbl_description">Short description (optional)</label>
+              <span id="descCharCount" class="field-hint">0 / 500</span>
+            </div>
+            <textarea id="reportDescription" class="input-ctrl" maxlength="500" rows="3" placeholder="Tell us what you see..."></textarea>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="reportPhotoInput" data-i18n="lbl_photo">Photo (optional)</label>
+            <input id="reportPhotoInput" type="file" accept="image/jpeg,image/png,image/webp" class="input-ctrl" style="padding: 8px;">
+            <span class="field-hint" data-i18n="photo_hint">Compressed automatically before sending (max 1.5 MB).</span>
+            <div id="photoPreviewWrap" class="hidden">
+              <img id="photoPreviewImg" class="photo-preview" alt="Selected issue preview">
+              <button type="button" id="removePhotoBtn" class="btn btn-secondary btn-sm" style="margin-top: 6px;" data-i18n="btn_remove_photo">Remove photo</button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="reportPhone" data-i18n="lbl_phone">Contact phone (optional)</label>
+            <input id="reportPhone" type="tel" class="input-ctrl" maxlength="20" placeholder="+91 98XXXXXXXX">
+            <span class="field-hint" data-i18n="phone_privacy_note">Stored privately for utility follow-up only, never shown to other citizens.</span>
+          </div>
+
+          <div id="duplicatePromptBox" class="alert-box alert-warn hidden">
+            <div id="duplicatePromptText" style="margin-bottom: 8px;"></div>
+            <div class="action-row">
+              <button type="button" id="dupAppendBtn" class="btn btn-secondary btn-sm" data-i18n="btn_add_existing">Add to previous report</button>
+              <button type="button" id="dupForceBtn" class="btn btn-secondary btn-sm" data-i18n="btn_send_new">Send as new report</button>
+            </div>
+          </div>
+
+          <div id="formFeedback" class="alert-box hidden"></div>
+
+          <button type="submit" id="sendReportBtn" class="btn btn-primary" data-i18n="btn_send_report">Send report</button>
+        </form>
+      </section>
+
+      <!-- Part 2: My reports -->
+      <section id="myReportsCard" class="card" aria-labelledby="myReportsHeading">
+        <div class="card-title-row">
+          <h2 id="myReportsHeading" class="card-title" data-i18n="sec_my_reports">My reports</h2>
+          <button type="button" id="refreshReportsBtn" class="btn btn-secondary btn-sm" data-i18n="btn_refresh">Refresh</button>
+        </div>
+        <div id="myReportsFeedback" class="alert-box alert-err hidden" style="margin-bottom: 10px;"></div>
+        <div id="myReportsEmpty" class="field-hint hidden" style="padding: 16px 0;" data-i18n="empty_reports">
+          You have not sent any reports yet. Use the form if you notice a water issue.
+        </div>
+        <div id="myReportsList" class="reports-list"></div>
+      </section>
+    </div>
+
+    <!-- Part 3: Emergency Helpline Notice (hidden if not set in settings) -->
+    <section id="helplineCard" class="card helpline-card hidden" aria-labelledby="helplineTitle">
+      <div>
+        <strong id="helplineTitle" data-i18n="helpline_title">Emergency? Call the water helpline</strong>
+        <div id="helplineSubText" class="field-hint" style="color: #92400e;"></div>
+      </div>
+      <a id="helplineLink" class="helpline-number" href="tel:"></a>
+    </section>
   </main>
-  <script src="/static/report.js"></script>
+
+  <script src="/static/report.js?v=20261201a"></script>
 </body>
 </html>

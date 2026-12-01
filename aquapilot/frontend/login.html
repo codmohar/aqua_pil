@@ -475,6 +475,8 @@
         const role = data.user.role;
         if (role === "Engineer") {
           window.location.href = "/engineer";
+        } else if (role === "Viewer" && (data.viewer_grievance_mode || window._viewerGrievanceMode)) {
+          window.location.href = "/report";
         } else {
           window.location.href = "/console";
         }
@@ -508,6 +510,7 @@
         const confRes = await fetch("/api/auth/config");
         if (confRes.ok) {
           const conf = await confRes.json();
+          window._viewerGrievanceMode = !!conf.viewer_grievance_mode;
           if (conf.demo_mode) {
             document.getElementById("demoSection").style.display = "block";
           }

@@ -10,7 +10,7 @@ import jwt
 import hashlib
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
-from fastapi import FastAPI, Depends, HTTPException, status, WebSocket, WebSocketDisconnect, Header, UploadFile, File, Form
+from fastapi import FastAPI, Depends, HTTPException, Request, status, WebSocket, WebSocketDisconnect, Header, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
@@ -37,6 +37,33 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def viewer_grievance_lockdown_middleware(request: Request, call_next):
+    """When VIEWER_GRIEVANCE_MODE=true, Viewer JWT tokens receive 403 on all operational API routes."""
+    if request.method != "OPTIONS" and reports.is_grievance_mode_enabled():
+        path = request.url.path or ""
+        if path.startswith("/api/"):
+            auth_hdr = request.headers.get("authorization") or ""
+            if auth_hdr.lower().startswith("bearer "):
+                token = auth_hdr[7:].strip()
+                try:
+                    payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+                    if str(payload.get("role") or "") == "Viewer":
+                        allowed = (
+                            path in ("/api/auth/login", "/api/auth/me", "/api/auth/config", "/api/health")
+                            or path == "/api/reports"
+                            or path.startswith("/api/reports/")
+                        )
+                        if not allowed:
+                            return JSONResponse(
+                                status_code=403,
+                                content={"detail": "Access forbidden: Citizen report portal only for Viewer accounts."}
+                            )
+                except Exception:
+                    pass
+    return await call_next(request)
 
 # Global in-memory network model & cached baseline
 current_wn = None
@@ -405,6 +432,12 @@ ROLE_PERMISSIONS_MATRIX = {
 }
 
 
+def _effective_allowed_actions(role: str) -> List[str]:
+    if role == "Viewer" and reports.is_grievance_mode_enabled():
+        return ["create_report", "read_own_reports", "read_geometry"]
+    return ROLE_PERMISSIONS_MATRIX.get(role, [])
+
+
 @app.get("/api/auth/me")
 def get_current_user_profile(user: dict = Depends(get_current_user)):
     """Returns the authenticated user's profile and server-enforced allowed actions list."""
@@ -413,7 +446,7 @@ def get_current_user_profile(user: dict = Depends(get_current_user)):
         "username": user["username"],
         "role": role,
         "full_name": user.get("full_name", user["username"]),
-        "allowed_actions": ROLE_PERMISSIONS_MATRIX.get(role, [])
+        "allowed_actions": _effective_allowed_actions(role)
     }
 
 
@@ -446,13 +479,15 @@ def login(creds: LoginRequest):
         entity_id=user["username"],
         details=f"User logged in with role {user['role']}"
     )
+    grievance_on = reports.is_grievance_mode_enabled()
     return {
         "token": token,
+        "viewer_grievance_mode": grievance_on,
         "user": {
             "username": user["username"],
             "role": user["role"],
             "full_name": user["full_name"],
-            "allowed_actions": ROLE_PERMISSIONS_MATRIX.get(user["role"], [])
+            "allowed_actions": _effective_allowed_actions(user["role"])
         }
     }
 
