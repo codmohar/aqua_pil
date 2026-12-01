@@ -415,3 +415,26 @@
   border: 3px solid #ffffff;
   box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.35);
 }
+
+/* Phase 6: Optional Gemini AI Helper */
+#tab-map .aquapilot-ai-box {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid #c4b5fd;
+  background: #f5f3ff;
+  margin-bottom: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+#tab-map .aquapilot-ai-summary {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #a78bfa;
+  background: #faf5ff;
+  color: #3b0764;
+  font-size: 0.82rem;
+  margin-bottom: 10px;
+}

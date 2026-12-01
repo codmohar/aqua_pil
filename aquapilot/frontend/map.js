@@ -1094,6 +1094,90 @@
     }
   }
 
+  // --- Phase 6: Optional Server-Side Gemini Helpers (Text Only) ---
+
+  function showAiSummaryCard(label, text) {
+    const card = document.getElementById('mapAiSummaryCard');
+    if (!card) return;
+    card.innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:4px;">
+        <span class="badge" style="background:#7c3aed; color:#ffffff; font-size:0.7rem;">✨ ${escapeHtml(label || 'AI-generated summary')}</span>
+        <button type="button" id="mapAiSummaryCloseBtn" class="btn btn-xs btn-outline">✕</button>
+      </div>
+      <div>${escapeHtml(text)}</div>
+    `;
+    card.classList.remove('hidden');
+    const closeBtn = document.getElementById('mapAiSummaryCloseBtn');
+    if (closeBtn) closeBtn.addEventListener('click', () => card.classList.add('hidden'));
+  }
+
+  async function runAiAreaQuery() {
+    const input = document.getElementById('mapAiSentenceInput');
+    const sentence = (input ? input.value : '').trim();
+    if (sentence.length < 2) {
+      setStatus('Describe your area in a short sentence first.', 'warning');
+      return;
+    }
+    const btn = document.getElementById('mapAiConvertBtn');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '⏳ Thinking...';
+    }
+    try {
+      const res = await fetch('/api/map/ai/describe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ task: 'area_query', text: sentence })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'AI helper error');
+      if (data.ok && data.search_query) {
+        const searchIn = document.getElementById('mapSearchInput');
+        if (searchIn) searchIn.value = data.search_query;
+        showAiSummaryCard(data.label, `Converted to clean area search: "${data.search_query}"`);
+        await runAreaSearch();
+      } else {
+        showAiSummaryCard(data.label, data.text || 'AI assistant unavailable. Enter area manually.');
+      }
+    } catch (err) {
+      setStatus(`AI helper fallback: ${err.message}`, 'warning');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '✨ Find Area';
+      }
+    }
+  }
+
+  async function runAiExplainPlacement() {
+    const btn = document.getElementById('mapAiExplainBtn');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '⏳ Explaining...';
+    }
+    try {
+      const res = await fetch('/api/map/ai/describe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          task: 'explain_placement',
+          area_name: mapState.areaName,
+          mode: mapState.mode
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'AI summary failed');
+      showAiSummaryCard(data.label || 'AI-generated summary', data.text || '');
+    } catch (err) {
+      setStatus(`AI explanation unavailable: ${err.message}`, 'warning');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '✨ Explain this placement';
+      }
+    }
+  }
+
   function startLivePolling() {
     if (mapState.livePollTimer) return;
     mapState.livePollTimer = setInterval(pollLiveMapAlerts, 3500);
@@ -1640,6 +1724,28 @@
       });
     });
 
+    const aiToggleBtn = document.getElementById('mapAiDescribeToggleBtn');
+    const aiBox = document.getElementById('mapAiDescribeBox');
+    const aiConvertBtn = document.getElementById('mapAiConvertBtn');
+    const aiSentenceInput = document.getElementById('mapAiSentenceInput');
+    const aiExplainBtn = document.getElementById('mapAiExplainBtn');
+
+    if (aiToggleBtn && aiBox) {
+      aiToggleBtn.addEventListener('click', () => {
+        aiBox.classList.toggle('hidden');
+      });
+    }
+    if (aiConvertBtn) aiConvertBtn.addEventListener('click', runAiAreaQuery);
+    if (aiSentenceInput) {
+      aiSentenceInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          runAiAreaQuery();
+        }
+      });
+    }
+    if (aiExplainBtn) aiExplainBtn.addEventListener('click', runAiExplainPlacement);
+
     window.addEventListener('online', () => setOfflineTileWarning(false));
     window.addEventListener('offline', () => setOfflineTileWarning(true, '⚠️ Map tiles need internet'));
   }
@@ -1704,6 +1810,8 @@
             <div class="aquapilot-map-search-group">
               <input type="text" id="mapSearchInput" class="input-text" placeholder="Search area, ward, or city (e.g. Indiranagar, Bengaluru)">
               <button type="button" id="mapSearchBtn" class="btn btn-primary btn-sm">🔍 Search Area</button>
+              <button type="button" id="mapAiDescribeToggleBtn" class="btn btn-outline btn-sm ${config?.gemini_available ? '' : 'hidden'}">✨ Describe my area in words</button>
+              <button type="button" id="mapAiExplainBtn" class="btn btn-outline btn-sm ${config?.gemini_available ? '' : 'hidden'}">✨ Explain this placement</button>
             </div>
 
             <div class="aquapilot-map-controls-group">
@@ -1764,6 +1872,12 @@
               <button type="button" id="mapResetMapViewBtn" class="btn btn-outline btn-sm">🏠 Reset view</button>
             </div>
           </div>
+
+          <div id="mapAiDescribeBox" class="aquapilot-ai-box hidden">
+            <input type="text" id="mapAiSentenceInput" class="input-text" style="flex:1; min-width:240px;" placeholder="e.g. Residential water zone near Indiranagar 100ft Road in east Bengaluru">
+            <button type="button" id="mapAiConvertBtn" class="btn btn-primary btn-sm">✨ Find Area</button>
+          </div>
+          <div id="mapAiSummaryCard" class="aquapilot-ai-summary hidden"></div>
 
           <div id="mapEngineerBar" class="aquapilot-engineer-bar hidden"></div>
           <div id="mapLiveBurstBanner" class="aquapilot-burst-banner hidden"></div>

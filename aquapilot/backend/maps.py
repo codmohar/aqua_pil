@@ -1138,7 +1138,149 @@ def get_map_layers(
     }
 
 
+def _call_gemini_text(prompt_text: str, timeout_s: float = 10.0) -> str:
+    """
+    Calls Google Gemini on the server using GEMINI_API_KEY & GEMINI_MODEL from .env.
+    Strict 10s timeout, returns plain human text only, never logs or exposes API keys.
+    """
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY missing")
+
+    from google import genai
+    from google.genai import types
+    import concurrent.futures
+
+    def _invoke():
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=int(timeout_s * 1000))
+        )
+        resp = client.models.generate_content(model=model_name, contents=prompt_text)
+        txt = getattr(resp, "text", None) or ""
+        return str(txt).strip()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(_invoke)
+        return fut.result(timeout=timeout_s)
+
+
+def _strip_quotes_and_coords(text: str, max_len: int = 120) -> str:
+    """Sanitizes Gemini area query into one short clean place-name line without numeric lat/lon."""
+    import re
+    clean = " ".join((text or "").replace("\n", " ").split()).strip(" \"'`.,;")
+    # Strip decimal lat/lon coordinate pairs & stray commas if model accidentally emitted any
+    clean = re.sub(r"-?\d{1,3}\.\d{3,},?\s*", "", clean)
+    clean = " ".join(clean.replace(" ,", ",").split()).strip(" ,;")
+    return clean[:max_len].strip()
+
+
 @router.post("/ai/describe")
 def ai_describe(payload: dict, user: dict = Depends(_current_user)):
+    """
+    Optional Gemini helper (text for humans only, never provides coordinates or math).
+    Supports tasks:
+      - 'area_query': convert natural sentence into a clean geocoder search string
+      - 'explain_placement': plain-language human summary of what network was placed where
+    """
     _require_map_enabled()
-    return {"status": "skeleton", "text": "", "ai_available": False}
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request payload must be a JSON object.")
+
+    task = str(payload.get("task") or "explain_placement").strip()
+    if task not in ("area_query", "explain_placement"):
+        raise HTTPException(status_code=400, detail="Unsupported AI helper task. Use 'area_query' or 'explain_placement'.")
+
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return {
+            "ok": False,
+            "ai_available": False,
+            "fallback": True,
+            "task": task,
+            "label": "AI-generated summary",
+            "search_query": "",
+            "text": "Optional AI assistant is unavailable (GEMINI_API_KEY is not set). Use standard area search directly."
+        }
+
+    ctx, net, version, net_area = _get_active_network_context()
+
+    if task == "area_query":
+        sentence = str(payload.get("text") or "").strip()
+        if len(sentence) < 2 or len(sentence) > 400:
+            raise HTTPException(status_code=400, detail="Describe your area in 2 to 400 characters.")
+        prompt = (
+            "Convert this natural-language location description into ONE short municipal place search query "
+            "(street/neighborhood, city, state/country) suitable for OpenStreetMap Nominatim. "
+            "Output ONLY the clean search query text. Never output coordinates, lat/lon numbers, scale factors, or quotes.\n\n"
+            f"Description: {sentence}"
+        )
+        try:
+            raw = _call_gemini_text(prompt, timeout_s=10.0)
+            cleaned = _strip_quotes_and_coords(raw, max_len=120)
+            if not cleaned:
+                raise ValueError("Empty search query")
+            return {
+                "ok": True,
+                "ai_available": True,
+                "fallback": False,
+                "task": task,
+                "label": "AI-generated summary",
+                "search_query": cleaned,
+                "text": f"Suggested search query: {cleaned}"
+            }
+        except Exception:
+            return {
+                "ok": False,
+                "ai_available": True,
+                "fallback": True,
+                "task": task,
+                "label": "AI-generated summary",
+                "search_query": "",
+                "text": "AI query helper timed out or was unavailable. Enter an area name directly in the Search Area box."
+            }
+
+    # task == "explain_placement"
+    saved = _load_saved_placement(ctx.network_id, version)
+    area_desc = str(payload.get("area_name") or (saved or {}).get("area_name") or net_area or "the selected map area").strip()[:160]
+    mode_desc = str(payload.get("mode") or (saved or {}).get("mode") or "fit_to_area").strip()
+    net_name = str(net.get("name") or ctx.network_id)
+    fac_count = len((ctx.assets or {}).get("facilities") or [])
+    sensor_cfg = (ctx.assets or {}).get("sensors") or {}
+    sensor_count = len(sensor_cfg.get("pressure_sensors") or []) + len(sensor_cfg.get("flow_sensors") or [])
+
+    prompt = (
+        "Write a concise 2-3 sentence plain-language summary for a municipal water operator describing this map overlay. "
+        "Mention only human-readable names and counts below; NEVER invent coordinates, scales, street addresses, or survey claims.\n"
+        f"- Network: {net_name} (v{version})\n"
+        f"- Pipes: {ctx.wn.num_pipes}, Junctions: {ctx.wn.num_junctions}, Sensors: {sensor_count}, Critical Facilities: {fac_count}\n"
+        f"- Target Area: {area_desc}\n"
+        f"- Placement Method: {'Native WGS84 coordinates' if mode_desc == 'wgs84_direct' else 'Approximate visual fit-to-area overlay'}"
+    )
+    try:
+        summary = _call_gemini_text(prompt, timeout_s=10.0)
+        if not summary:
+            raise ValueError("Empty summary")
+        return {
+            "ok": True,
+            "ai_available": True,
+            "fallback": False,
+            "task": task,
+            "label": "AI-generated summary",
+            "text": summary
+        }
+    except Exception:
+        fallback_txt = (
+            f"Showing {net_name} (v{version}) with {ctx.wn.num_pipes} pipelines, {sensor_count} sensors, "
+            f"and {fac_count} critical facilities overlaid near {area_desc}. "
+            "Approximate placement only; verify against a GIS survey before field work."
+        )
+        return {
+            "ok": False,
+            "ai_available": True,
+            "fallback": True,
+            "task": task,
+            "label": "AI-generated summary",
+            "text": fallback_txt
+        }
