@@ -1,0 +1,30 @@
+{
+  "_comment_header": [
+    "AquaPilot Progressive Web App (PWA) Manifest",
+    "Defines mobile display parameters, home-screen icons, and standalone theme colors.",
+    "Enables field engineers to install the app on mobile devices for offline response.",
+    "Does NOT execute background logic or handle push messages (handled by sw.js).",
+    "Does NOT bypass authentication or network encryption requirements."
+  ],
+  "name": "AquaPilot Field Response",
+  "short_name": "AquaPilot",
+  "description": "Mobile response application for municipal water distribution technicians and repair crews.",
+  "start_url": "/engineer",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0284c7",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/static/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/static/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

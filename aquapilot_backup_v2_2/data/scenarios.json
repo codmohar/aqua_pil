@@ -1,0 +1,116 @@
+{
+  "facilities": [
+    {
+      "id": "HOSP-01",
+      "name": "City Central Hospital",
+      "type": "hospital",
+      "node_id": "121",
+      "min_pressure_m": 15.0,
+      "base_demand_lps": 2.63,
+      "priority": "CRITICAL",
+      "beds": 350
+    },
+    {
+      "id": "HOSP-02",
+      "name": "District General Hospital",
+      "type": "hospital",
+      "node_id": "167",
+      "min_pressure_m": 15.0,
+      "base_demand_lps": 0.92,
+      "priority": "CRITICAL",
+      "beds": 200
+    },
+    {
+      "id": "SCH-01",
+      "name": "North Municipal High School",
+      "type": "school",
+      "node_id": "213",
+      "min_pressure_m": 10.0,
+      "base_demand_lps": 0.88,
+      "priority": "HIGH",
+      "students": 1200
+    },
+    {
+      "id": "FIRE-01",
+      "name": "Metro Fire Station #4",
+      "type": "fire_station",
+      "node_id": "261",
+      "min_pressure_m": 12.0,
+      "base_demand_lps": 0.0,
+      "priority": "HIGH",
+      "vehicles": 6
+    }
+  ],
+  "sensors": {
+    "pressure_sensors": [
+      {
+        "id": "PS-105",
+        "node_id": "105",
+        "name": "Northwest Sector Pressure",
+        "noise_std_m": 0.3
+      },
+      {
+        "id": "PS-147",
+        "node_id": "147",
+        "name": "Northeast Sector Pressure",
+        "noise_std_m": 0.3
+      },
+      {
+        "id": "PS-185",
+        "node_id": "185",
+        "name": "Central District Pressure",
+        "noise_std_m": 0.3
+      },
+      {
+        "id": "PS-215",
+        "node_id": "215",
+        "name": "Southeast Sector Pressure",
+        "noise_std_m": 0.3
+      },
+      {
+        "id": "PS-273",
+        "node_id": "273",
+        "name": "Southwest Sector Pressure",
+        "noise_std_m": 0.3
+      }
+    ],
+    "flow_sensors": [
+      {
+        "id": "FS-20",
+        "pipe_id": "20",
+        "name": "Main Intake Conduit Flow",
+        "noise_std_lps": 0.5
+      },
+      {
+        "id": "FS-125",
+        "pipe_id": "125",
+        "name": "Primary Grid Feed Flow",
+        "noise_std_lps": 0.5
+      }
+    ]
+  },
+  "benchmark_scenarios": [
+    {
+      "id": "SCEN-01",
+      "pipe_id": "113",
+      "leak_coeff": 0.035,
+      "leak_size_label": "Major Burst (0.035 m³/s/√m)",
+      "description": "Severe rupture on Pipe 113 near City Central Hospital corridor"
+    },
+    {
+      "id": "SCEN-02",
+      "pipe_id": "161",
+      "leak_coeff": 0.025,
+      "leak_size_label": "Medium Burst (0.025 m³/s/√m)",
+      "description": "Medium crack on Pipe 161 near residential area"
+    },
+    {
+      "id": "SCEN-03",
+      "pipe_id": "211",
+      "leak_coeff": 0.015,
+      "leak_size_label": "Moderate Leak (0.015 m³/s/√m)",
+      "description": "Moderate leak on Pipe 211 south branch"
+    }
+  ],
+  "precomputed_fallbacks": {}
+}

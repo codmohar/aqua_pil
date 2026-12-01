@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+aquapilot.db-wal
+aquapilot.db-shm
+temp.bin
+temp.inp
+temp.rpt
+.DS_Store
