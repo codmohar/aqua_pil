@@ -20,6 +20,7 @@ from . import store
 from . import engine
 from . import brain
 from . import maps
+from . import reports
 from .hub import hub, broadcast_sync
 
 SECRET_KEY = "aquapilot-national-hackathon-secure-key"
@@ -27,6 +28,7 @@ ALGORITHM = "HS256"
 
 app = FastAPI(title="AquaPilot API", version="1.0.0")
 app.include_router(maps.router)
+app.include_router(reports.router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -459,7 +461,8 @@ def auth_config():
     """Returns runtime public auth config such as DEMO_MODE."""
     demo_mode_val = os.environ.get("DEMO_MODE", "true").strip().lower() in ("true", "1", "yes")
     return {
-        "demo_mode": demo_mode_val
+        "demo_mode": demo_mode_val,
+        "viewer_grievance_mode": reports.is_grievance_mode_enabled()
     }
 
 
@@ -2708,6 +2711,12 @@ if os.path.exists(FRONTEND_DIR):
     @app.get("/engineer")
     def serve_engineer():
         return FileResponse(os.path.join(FRONTEND_DIR, "engineer.html"))
+
+    @app.get("/report")
+    def serve_report():
+        if not reports.is_grievance_mode_enabled():
+            raise HTTPException(status_code=404, detail="Not found")
+        return FileResponse(os.path.join(FRONTEND_DIR, "report.html"))
 
     @app.get("/sw.js")
     def serve_sw():
