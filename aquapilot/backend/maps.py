@@ -288,7 +288,7 @@ def _get_active_network_context():
     return ctx, net, version, area_name
 
 
-def _extract_raw_bounds(wn) -> Dict[str, Any]:
+def _extract_raw_bounds(wn, topology: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Computes raw schematic bounding box across all network node coordinates & vertices."""
     xs: List[float] = []
     ys: List[float] = []
@@ -301,12 +301,18 @@ def _extract_raw_bounds(wn) -> Dict[str, Any]:
             xs.append(x)
             ys.append(y)
 
-    for _, link in wn.links():
-        for vx, vy in (getattr(link, "vertices", None) or []):
-            fx, fy = float(vx), float(vy)
-            if math.isfinite(fx) and math.isfinite(fy):
-                xs.append(fx)
-                ys.append(fy)
+    # If INP omitted coordinates (all zero/missing), reuse engine topology schematic layout
+    zero_count = sum(1 for x, y in zip(xs, ys) if x == 0.0 and y == 0.0)
+    if (not xs or zero_count > len(xs) * 0.5) and topology and topology.get("nodes"):
+        xs = [float(n["x"]) for n in topology["nodes"] if math.isfinite(float(n.get("x", 0.0)))]
+        ys = [float(n["y"]) for n in topology["nodes"] if math.isfinite(float(n.get("y", 0.0)))]
+    else:
+        for _, link in wn.links():
+            for vx, vy in (getattr(link, "vertices", None) or []):
+                fx, fy = float(vx), float(vy)
+                if math.isfinite(fx) and math.isfinite(fy):
+                    xs.append(fx)
+                    ys.append(fy)
 
     if not xs or not ys:
         return {
@@ -503,7 +509,7 @@ def get_map_placement(user: dict = Depends(_current_user)):
     _require_map_enabled()
     ensure_map_table()
     ctx, net, version, net_area = _get_active_network_context()
-    raw_bounds = _extract_raw_bounds(ctx.wn)
+    raw_bounds = _extract_raw_bounds(ctx.wn, ctx.topology)
     wgs84 = detect_wgs84_coordinates(raw_bounds)
     saved = _load_saved_placement(ctx.network_id, version)
 
@@ -580,7 +586,7 @@ def save_map_placement(payload: dict, user: dict = Depends(_require_placement_ed
         raise HTTPException(status_code=400, detail=f"Unsupported placement mode '{mode}'.")
 
     ctx, net, version, net_area = _get_active_network_context()
-    raw_bounds = _extract_raw_bounds(ctx.wn)
+    raw_bounds = _extract_raw_bounds(ctx.wn, ctx.topology)
     area_name = str(payload.get("area_name") or net_area or "").strip()[:200]
 
     if mode == "wgs84_direct":
@@ -675,10 +681,359 @@ def save_map_placement(payload: dict, user: dict = Depends(_require_placement_ed
     }
 
 
+_ZONE_PALETTE = ["#0284c7", "#059669", "#d97706", "#7c3aed", "#db2777", "#0d9488", "#4f46e5"]
+
+
+def _get_live_telemetry_snapshot(ctx) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """Reads current pressure & flow telemetry read-only without mutating simulation state."""
+    pressures: Dict[str, float] = {}
+    flows: Dict[str, float] = {}
+    try:
+        from . import brain, engine
+        current_hour = (brain.sim_clock.sim_time_seconds // 3600) % 24
+        reading = engine.generate_stream_reading(
+            ctx.baseline,
+            current_hour,
+            noise=False,
+            active_bursts=getattr(brain.sim_clock, "active_bursts", [])
+        )
+        pressures = {str(k): round(float(v), 2) for k, v in (reading.get("pressures") or {}).items()}
+        flows = {str(k): round(float(v), 2) for k, v in (reading.get("flows") or {}).items()}
+    except Exception:
+        base_p = (ctx.baseline or {}).get("node_pressures") or {}
+        base_f = (ctx.baseline or {}).get("pipe_flows") or {}
+        pressures = {str(k): round(float(v[0]), 2) for k, v in base_p.items() if isinstance(v, list) and v}
+        flows = {str(k): round(float(v[0]), 2) for k, v in base_f.items() if isinstance(v, list) and v}
+    return pressures, flows
+
+
+def _feature_collection(features: List[Dict[str, Any]]) -> Dict[str, Any]:
+    return {"type": "FeatureCollection", "features": features}
+
+
 @router.get("/layers")
-def get_map_layers(user: dict = Depends(_current_user)):
+def get_map_layers(
+    south: Optional[float] = None,
+    north: Optional[float] = None,
+    west: Optional[float] = None,
+    east: Optional[float] = None,
+    scale_multiplier: float = 1.0,
+    rotation_deg: float = 0.0,
+    user: dict = Depends(_current_user)
+):
+    """
+    Returns active pipeline network, sensors, valves, facilities & zones transformed to WGS84 GeoJSON.
+    Reads existing topology/assets/live telemetry strictly read-only.
+    """
     _require_map_enabled()
-    return {"status": "skeleton", "features": []}
+    ensure_map_table()
+    ctx, net, version, net_area = _get_active_network_context()
+    raw_bounds = _extract_raw_bounds(ctx.wn, ctx.topology)
+    wgs84 = detect_wgs84_coordinates(raw_bounds)
+
+    mode: Optional[str] = None
+    transform: Dict[str, Any] = {}
+    bbox: Optional[Dict[str, float]] = None
+
+    # Allow live draft preview when all 4 bbox query params are supplied
+    if all(v is not None for v in (south, north, west, east)):
+        valid_bb = _validate_bbox({"south": south, "north": north, "west": west, "east": east})
+        if not (math.isfinite(scale_multiplier) and 0.1 <= scale_multiplier <= 10.0):
+            raise HTTPException(status_code=400, detail="Scale multiplier must be between 0.1 and 10.0.")
+        if not (math.isfinite(rotation_deg) and -180.0 <= rotation_deg <= 180.0):
+            raise HTTPException(status_code=400, detail="Rotation angle must be between -180 and 180 degrees.")
+        mode = "fit_to_area"
+        bbox = valid_bb
+        transform = {
+            "type": "fit_to_area",
+            "bbox": valid_bb,
+            "center_lat": (valid_bb["south"] + valid_bb["north"]) / 2.0,
+            "center_lon": (valid_bb["west"] + valid_bb["east"]) / 2.0,
+            "scale_multiplier": float(scale_multiplier),
+            "rotation_deg": float(rotation_deg),
+        }
+    else:
+        saved = _load_saved_placement(ctx.network_id, version)
+        if saved:
+            mode = saved["mode"]
+            transform = saved.get("transform") or {}
+            bbox = saved.get("bbox")
+        elif wgs84:
+            mode = "wgs84_direct"
+            transform = {"type": "wgs84_direct"}
+            bbox = {
+                "south": round(raw_bounds["min_y"], 6),
+                "north": round(raw_bounds["max_y"], 6),
+                "west": round(raw_bounds["min_x"], 6),
+                "east": round(raw_bounds["max_x"], 6),
+            }
+
+    if not mode or not bbox:
+        return {
+            "placed": False,
+            "network_id": ctx.network_id,
+            "network_name": net.get("name", ctx.network_id),
+            "network_version": version,
+            "pipe_count": ctx.wn.num_pipes,
+            "node_count": ctx.wn.num_nodes,
+            "use_canvas_recommended": ctx.wn.num_pipes > 2000,
+            "layers": {}
+        }
+
+    # Build zone lookup & colors
+    topo = ctx.topology or {}
+    topo_nodes = topo.get("nodes") or []
+    topo_links = topo.get("links") or []
+    raw_xy_by_node: Dict[str, Tuple[float, float]] = {}
+    node_info_map: Dict[str, Dict[str, Any]] = {}
+    for nd in topo_nodes:
+        nid = str(nd["id"])
+        raw_xy_by_node[nid] = (float(nd["x"]), float(nd["y"]))
+        node_info_map[nid] = nd
+
+    # Ensure raw_bounds matches topological coords if INP lacked native coordinates
+    if (raw_bounds.get("count") or 0) < 2 and raw_xy_by_node:
+        rxs = [p[0] for p in raw_xy_by_node.values()]
+        rys = [p[1] for p in raw_xy_by_node.values()]
+        raw_bounds = {
+            "min_x": min(rxs), "max_x": max(rxs),
+            "min_y": min(rys), "max_y": max(rys),
+            "width": max(max(rxs) - min(rxs), 1e-6),
+            "height": max(max(rys) - min(rys), 1e-6),
+            "cx": (min(rxs) + max(rxs)) / 2.0,
+            "cy": (min(rys) + max(rys)) / 2.0,
+        }
+
+    assets = ctx.assets or {}
+    zones_raw = assets.get("zones") or []
+    zone_colors: Dict[str, str] = {}
+    zone_summaries: List[Dict[str, Any]] = []
+    for idx, z in enumerate(zones_raw):
+        zname = str(z.get("name") or f"Zone {idx + 1}")
+        color = _ZONE_PALETTE[idx % len(_ZONE_PALETTE)]
+        zone_colors[zname] = color
+        zone_summaries.append({
+            "zone_id": z.get("zone_id", f"ZONE-{idx + 1}"),
+            "name": zname,
+            "color": color,
+            "node_count": int(z.get("node_count") or len(z.get("nodes") or []))
+        })
+
+    pressures, flows = _get_live_telemetry_snapshot(ctx)
+
+    # Transform all node points once
+    node_latlon: Dict[str, Tuple[float, float]] = {}
+    for nid, (rx, ry) in raw_xy_by_node.items():
+        node_latlon[nid] = transform_xy_to_latlon(rx, ry, mode, transform, raw_bounds)
+
+    junction_features: List[Dict[str, Any]] = []
+    source_features: List[Dict[str, Any]] = []
+    for nd in topo_nodes:
+        nid = str(nd["id"])
+        lat, lon = node_latlon[nid]
+        zname = nd.get("zone") or "General Zone"
+        zcolor = zone_colors.get(zname, "#0284c7")
+        props = {
+            "id": nid,
+            "feature_type": nd.get("type", "junction"),
+            "elevation_m": round(float(nd.get("elevation", 0.0)), 2),
+            "base_demand_lps": round(float(nd.get("base_demand", 0.0)), 2),
+            "zone": zname,
+            "zone_color": zcolor,
+            "pressure_m": pressures.get(nid),
+        }
+        feat = {
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [round(lon, 7), round(lat, 7)]},
+            "properties": props
+        }
+        if nd.get("type") in ("tank", "reservoir"):
+            source_features.append(feat)
+        else:
+            junction_features.append(feat)
+
+    # Pipes (with [VERTICES] bends!), Pumps, Native Valves
+    pipe_features: List[Dict[str, Any]] = []
+    pump_features: List[Dict[str, Any]] = []
+    valve_features: List[Dict[str, Any]] = []
+    link_midpoints: Dict[str, Tuple[float, float]] = {}
+
+    for lk in topo_links:
+        lid = str(lk["id"])
+        s_id = str(lk["start"])
+        e_id = str(lk["end"])
+        if s_id not in node_latlon or e_id not in node_latlon:
+            continue
+
+        coords_latlon: List[Tuple[float, float]] = [node_latlon[s_id]]
+        try:
+            wn_link = ctx.wn.get_link(lid)
+            for vx, vy in (getattr(wn_link, "vertices", None) or []):
+                v_lat, v_lon = transform_xy_to_latlon(float(vx), float(vy), mode, transform, raw_bounds)
+                coords_latlon.append((v_lat, v_lon))
+        except Exception:
+            pass
+        coords_latlon.append(node_latlon[e_id])
+
+        mid_idx = len(coords_latlon) // 2
+        if len(coords_latlon) == 2:
+            mid_lat = (coords_latlon[0][0] + coords_latlon[1][0]) / 2.0
+            mid_lon = (coords_latlon[0][1] + coords_latlon[1][1]) / 2.0
+        else:
+            mid_lat, mid_lon = coords_latlon[mid_idx]
+        link_midpoints[lid] = (mid_lat, mid_lon)
+
+        start_node = node_info_map.get(s_id, {})
+        zname = start_node.get("zone") or "General Zone"
+        zcolor = zone_colors.get(zname, "#0284c7")
+
+        ltype = lk.get("type", "pipe")
+        props = {
+            "id": lid,
+            "feature_type": ltype,
+            "start": s_id,
+            "end": e_id,
+            "diameter_mm": lk.get("diameter_mm", 0.0),
+            "length_m": lk.get("length_m", 0.0),
+            "status": lk.get("status", "OPEN"),
+            "zone": zname,
+            "zone_color": zcolor,
+            "flow_lps": flows.get(lid),
+            "has_flow_sensor": bool(lk.get("flow_sensor")),
+        }
+
+        geojson_coords = [[round(lon, 7), round(lat, 7)] for lat, lon in coords_latlon]
+        pipe_features.append({
+            "type": "Feature",
+            "geometry": {"type": "LineString", "coordinates": geojson_coords},
+            "properties": props
+        })
+
+        if ltype == "pump":
+            pump_features.append({
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [round(mid_lon, 7), round(mid_lat, 7)]},
+                "properties": {**props, "feature_type": "pump"}
+            })
+        elif ltype == "valve":
+            valve_features.append({
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [round(mid_lon, 7), round(mid_lat, 7)]},
+                "properties": {**props, "feature_type": "valve", "is_native": True, "label": lid, "target_pipe": lid}
+            })
+
+    # Include proposed/virtual pipe valves from ctx.valves when not already native
+    seen_valve_ids = {f["properties"]["id"] for f in valve_features}
+    for v_entry in (ctx.valves or []):
+        vid = str(v_entry.get("id") or "")
+        if not vid or vid in seen_valve_ids:
+            continue
+        target_pipe = str(v_entry.get("target") or "")
+        node_id = str(v_entry.get("node") or "")
+        pos = link_midpoints.get(target_pipe) or node_latlon.get(node_id)
+        if not pos:
+            continue
+        vlat, vlon = pos
+        valve_features.append({
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [round(vlon, 7), round(vlat, 7)]},
+            "properties": {
+                "id": vid,
+                "feature_type": "valve",
+                "is_native": bool(v_entry.get("is_native")),
+                "label": v_entry.get("label") or vid,
+                "target_pipe": target_pipe,
+                "node": node_id,
+                "status": "OPEN"
+            }
+        })
+
+    # Sensors (pressure sensors at nodes + flow sensors on pipes)
+    sensor_features: List[Dict[str, Any]] = []
+    sensors_cfg = assets.get("sensors") or {}
+    for ps in (sensors_cfg.get("pressure_sensors") or []):
+        nid = str(ps.get("node_id") or "")
+        if nid not in node_latlon:
+            continue
+        slat, slon = node_latlon[nid]
+        sensor_features.append({
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [round(slon, 7), round(slat, 7)]},
+            "properties": {
+                "id": str(ps.get("sensor_id") or f"PS-{nid}"),
+                "feature_type": "sensor",
+                "sensor_kind": "pressure",
+                "target_id": nid,
+                "reading": pressures.get(nid),
+                "unit": "m"
+            }
+        })
+    for fs in (sensors_cfg.get("flow_sensors") or []):
+        pid = str(fs.get("pipe_id") or "")
+        if pid not in link_midpoints:
+            continue
+        flat, flon = link_midpoints[pid]
+        sensor_features.append({
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [round(flon, 7), round(flat, 7)]},
+            "properties": {
+                "id": str(fs.get("sensor_id") or f"FS-{pid}"),
+                "feature_type": "sensor",
+                "sensor_kind": "flow",
+                "target_id": pid,
+                "reading": flows.get(pid),
+                "unit": "L/s"
+            }
+        })
+
+    # Critical facilities (hospitals, schools, fire stations)
+    facility_features: List[Dict[str, Any]] = []
+    for fac in (assets.get("facilities") or []):
+        nid = str(fac.get("node_id") or "")
+        if nid not in node_latlon:
+            continue
+        flat, flon = node_latlon[nid]
+        facility_features.append({
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [round(flon, 7), round(flat, 7)]},
+            "properties": {
+                "id": str(fac.get("facility_id") or nid),
+                "name": str(fac.get("name") or nid),
+                "feature_type": "facility",
+                "facility_type": str(fac.get("type") or "facility"),
+                "node_id": nid,
+                "min_pressure_m": fac.get("min_pressure_m"),
+                "required_demand_lps": fac.get("required_demand_lps"),
+                "priority_level": fac.get("priority_level"),
+                "pressure_m": pressures.get(nid),
+            }
+        })
+
+    is_approx = mode != "wgs84_direct"
+    return {
+        "placed": True,
+        "network_id": ctx.network_id,
+        "network_name": net.get("name", ctx.network_id),
+        "network_version": version,
+        "area_name": net_area,
+        "mode": mode,
+        "bbox": bbox,
+        "is_approximate": is_approx,
+        "disclaimer": APPROXIMATE_DISCLAIMER if is_approx else "Native WGS84 coordinates detected",
+        "pipe_count": len(pipe_features),
+        "node_count": len(topo_nodes),
+        "use_canvas_recommended": len(pipe_features) > 2000,
+        "zones": zone_summaries,
+        "layers": {
+            "pipes": _feature_collection(pipe_features),
+            "junctions": _feature_collection(junction_features),
+            "sources": _feature_collection(source_features),
+            "pumps": _feature_collection(pump_features),
+            "valves": _feature_collection(valve_features),
+            "sensors": _feature_collection(sensor_features),
+            "facilities": _feature_collection(facility_features),
+        }
+    }
 
 
 @router.post("/ai/describe")

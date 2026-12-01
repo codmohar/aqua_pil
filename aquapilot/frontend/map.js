@@ -1,4 +1,4 @@
-// AquaPilot Optional Real-World Map View Controller (Phase 3: Placement)
+// AquaPilot Optional Real-World Map View Controller (Phase 4: Pipeline Overlay & Canvas Mode)
 // Loaded lazily ONLY when /api/map/config returns { enabled: true }.
 // Wrapped in try/catch so Leaflet/tile/geocoder errors stay isolated inside #tab-map.
 
@@ -9,6 +9,8 @@
   const LEAFLET_FALLBACK_JS_URL = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
   const APPROX_DISCLAIMER = 'Approximate placement. Verify against a GIS survey before field use';
   const M_PER_DEG_LAT = 111320.0;
+  const JUNCTION_MIN_ZOOM = 14;
+  const LABEL_MIN_ZOOM = 16;
 
   const mapState = {
     config: null,
@@ -21,13 +23,14 @@
     swMarker: null,
     neMarker: null,
     tileOpacity: 0.60,
+    pipeOpacity: 0.90,
     basemapStyle: 'streets',
     isMapHidden: false,
     tilesFailedCount: 0,
     leafletLoaded: false,
     initialized: false,
     pendingObserver: null,
-    // Phase 3 placement state
+    // Placement state
     placement: null,
     rawBounds: null,
     networkId: null,
@@ -40,8 +43,41 @@
     scaleMultiplier: 1.0,
     rotationDeg: 0.0,
     drawMode: false,
-    drawFirstCorner: null
+    drawFirstCorner: null,
+    // Phase 4 overlay layers & performance state
+    layersData: null,
+    canvasRenderer: null,
+    pipesGroup: null,
+    junctionsGroup: null,
+    sourcesGroup: null,
+    valvesGroup: null,
+    sensorsGroup: null,
+    facilitiesGroup: null,
+    labelsGroup: null,
+    highlightGroup: null,
+    featureIndex: new Map(),
+    networkBounds: null,
+    drawGeneration: 0,
+    fetchDebounceTimer: null,
+    zoomDebounceTimer: null,
+    toggles: {
+      pipes: true,
+      junctions: true,
+      sources: true,
+      valves: true,
+      sensors: true,
+      facilities: true,
+      zones: false
+    }
   };
+
+  function escapeHtml(val) {
+    return String(val ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
 
   function setStatus(msg, type = 'info') {
     const el = document.getElementById('mapStatusBanner');
@@ -271,32 +307,32 @@
     const bounds = window.L.latLngBounds([bb.south, bb.west], [bb.north, bb.east]);
     mapState.bboxRect = window.L.rectangle(bounds, {
       color: '#0284c7',
-      weight: 2,
+      weight: 1.5,
       dashArray: '6 4',
-      fillOpacity: 0.05
+      fillOpacity: 0.03,
+      interactive: false
     }).addTo(mapState.placementGroup);
 
-    // Draw rotated & aspect-preserving network bounding footprint preview
     const rb = mapState.rawBounds;
     if (rb && mapState.mode !== 'wgs84_direct') {
-      const cornersRaw = [
+      const cornersLatLng = [
         [rb.min_x, rb.min_y],
         [rb.max_x, rb.min_y],
         [rb.max_x, rb.max_y],
         [rb.min_x, rb.max_y]
-      ];
-      const cornersLatLng = cornersRaw.map(([x, y]) =>
+      ].map(([x, y]) =>
         transformXYToLatLonLocal(x, y, bb, rb, mapState.scaleMultiplier, mapState.rotationDeg)
       );
       mapState.footprintPoly = window.L.polygon(cornersLatLng, {
         color: '#059669',
-        weight: 2,
+        weight: 1,
+        dashArray: '3 3',
         fillColor: '#10b981',
-        fillOpacity: 0.14
+        fillOpacity: 0.04,
+        interactive: false
       }).addTo(mapState.placementGroup);
     }
 
-    // Draggable Move & Resize handles for Admin / Operator
     if (mapState.config?.can_edit && mapState.mode !== 'wgs84_direct') {
       const cLat = (bb.south + bb.north) / 2.0;
       const cLon = (bb.west + bb.east) / 2.0;
@@ -323,7 +359,10 @@
         };
         updatePlacementOverlayGeometryOnly();
       });
-      mapState.centerMarker.on('dragend', () => renderPlacementLayers(false));
+      mapState.centerMarker.on('dragend', () => {
+        renderPlacementLayers(false);
+        scheduleLayersRefresh();
+      });
 
       const cornerIcon = window.L.divIcon({
         className: 'aquapilot-corner-handle',
@@ -346,7 +385,10 @@
         };
         updatePlacementOverlayGeometryOnly();
       });
-      mapState.swMarker.on('dragend', () => renderPlacementLayers(false));
+      mapState.swMarker.on('dragend', () => {
+        renderPlacementLayers(false);
+        scheduleLayersRefresh();
+      });
 
       mapState.neMarker = window.L.marker([bb.north, bb.east], { icon: cornerIcon, draggable: true })
         .bindTooltip('Drag NE corner to resize')
@@ -362,7 +404,10 @@
         };
         updatePlacementOverlayGeometryOnly();
       });
-      mapState.neMarker.on('dragend', () => renderPlacementLayers(false));
+      mapState.neMarker.on('dragend', () => {
+        renderPlacementLayers(false);
+        scheduleLayersRefresh();
+      });
     }
 
     if (flyTo) {
@@ -393,6 +438,472 @@
     if (mapState.neMarker) mapState.neMarker.setLatLng([bb.north, bb.east]);
   }
 
+  // --- Phase 4: Pipeline & Infrastructure Overlay ---
+
+  function ensureLayerGroups() {
+    if (!mapState.map || typeof window.L === 'undefined') return;
+    if (!mapState.pipesGroup) mapState.pipesGroup = window.L.layerGroup().addTo(mapState.map);
+    if (!mapState.junctionsGroup) mapState.junctionsGroup = window.L.layerGroup();
+    if (!mapState.sourcesGroup) mapState.sourcesGroup = window.L.layerGroup().addTo(mapState.map);
+    if (!mapState.valvesGroup) mapState.valvesGroup = window.L.layerGroup().addTo(mapState.map);
+    if (!mapState.sensorsGroup) mapState.sensorsGroup = window.L.layerGroup().addTo(mapState.map);
+    if (!mapState.facilitiesGroup) mapState.facilitiesGroup = window.L.layerGroup().addTo(mapState.map);
+    if (!mapState.labelsGroup) mapState.labelsGroup = window.L.layerGroup();
+    if (!mapState.highlightGroup) mapState.highlightGroup = window.L.layerGroup().addTo(mapState.map);
+  }
+
+  function clearPipelineLayers() {
+    mapState.drawGeneration += 1;
+    mapState.featureIndex.clear();
+    [
+      mapState.pipesGroup,
+      mapState.junctionsGroup,
+      mapState.sourcesGroup,
+      mapState.valvesGroup,
+      mapState.sensorsGroup,
+      mapState.facilitiesGroup,
+      mapState.labelsGroup,
+      mapState.highlightGroup
+    ].forEach((grp) => {
+      if (grp) grp.clearLayers();
+    });
+  }
+
+  function buildFeaturePopupHtml(props) {
+    const ftype = props.feature_type || 'feature';
+    if (ftype === 'pipe' || ftype === 'pump' || ftype === 'valve' && props.start) {
+      const flowTxt = props.flow_lps != null ? `${props.flow_lps} L/s` : '—';
+      return `
+        <div style="min-width:190px; font-size:12px;">
+          <strong>Pipe / Link: ${escapeHtml(props.id)}</strong> (${escapeHtml(ftype.toUpperCase())})<br>
+          Route: <code>${escapeHtml(props.start)}</code> → <code>${escapeHtml(props.end)}</code><br>
+          Diameter: <b>${escapeHtml(props.diameter_mm)} mm</b> • Length: <b>${escapeHtml(props.length_m)} m</b><br>
+          Zone: ${escapeHtml(props.zone || 'General')}<br>
+          Current Flow: <b>${escapeHtml(flowTxt)}</b> • Status: <b>${escapeHtml(props.status || 'OPEN')}</b>
+        </div>
+      `;
+    }
+    if (ftype === 'facility') {
+      const pTxt = props.pressure_m != null ? `${props.pressure_m} m` : '—';
+      return `
+        <div style="min-width:190px; font-size:12px;">
+          <strong>${escapeHtml(props.name || props.id)}</strong> (${escapeHtml(props.facility_type)})<br>
+          Node: <code>${escapeHtml(props.node_id)}</code> • Priority: <b>${escapeHtml(props.priority_level || 'CRITICAL')}</b><br>
+          Live Pressure: <b>${escapeHtml(pTxt)}</b> (Min: ${escapeHtml(props.min_pressure_m)} m)
+        </div>
+      `;
+    }
+    if (ftype === 'sensor') {
+      const rTxt = props.reading != null ? `${props.reading} ${props.unit}` : '—';
+      return `
+        <div style="min-width:180px; font-size:12px;">
+          <strong>Sensor ${escapeHtml(props.id)}</strong> (${escapeHtml(props.sensor_kind)})<br>
+          Target: <code>${escapeHtml(props.target_id)}</code><br>
+          Live Reading: <b>${escapeHtml(rTxt)}</b>
+        </div>
+      `;
+    }
+    if (ftype === 'valve') {
+      return `
+        <div style="min-width:180px; font-size:12px;">
+          <strong>Valve ${escapeHtml(props.label || props.id)}</strong><br>
+          Target Pipe: <code>${escapeHtml(props.target_pipe || '—')}</code><br>
+          Type: ${props.is_native ? 'Native EPANET Valve' : 'Isolation Valve'} • Status: <b>${escapeHtml(props.status || 'OPEN')}</b>
+        </div>
+      `;
+    }
+    const pTxt = props.pressure_m != null ? `${props.pressure_m} m` : '—';
+    return `
+      <div style="min-width:180px; font-size:12px;">
+        <strong>${escapeHtml(ftype.toUpperCase())}: ${escapeHtml(props.id)}</strong><br>
+        Zone: ${escapeHtml(props.zone || 'General')}<br>
+        Elevation: ${escapeHtml(props.elevation_m)} m • Demand: ${escapeHtml(props.base_demand_lps)} L/s<br>
+        Current Pressure: <b>${escapeHtml(pTxt)}</b>
+      </div>
+    `;
+  }
+
+  function showSelectionDetails(props) {
+    const card = document.getElementById('mapSelectionDetails');
+    if (!card || !props) return;
+    card.classList.remove('hidden');
+    card.innerHTML = buildFeaturePopupHtml(props);
+  }
+
+  function getPipeWeight(diameterMm) {
+    const d = Number(diameterMm) || 150;
+    return Math.max(1.8, Math.min(7.5, d / 110.0));
+  }
+
+  function getPipeColor(props) {
+    if (mapState.toggles.zones && props.zone_color) {
+      return props.zone_color;
+    }
+    if (props.feature_type === 'pump') return '#7c3aed';
+    if (props.feature_type === 'valve') return '#d97706';
+    return '#0284c7';
+  }
+
+  function renderZoneLegend(zones) {
+    const leg = document.getElementById('mapZoneLegend');
+    if (!leg) return;
+    if (!mapState.toggles.zones || !zones || zones.length === 0) {
+      leg.classList.add('hidden');
+      leg.innerHTML = '';
+      return;
+    }
+    leg.classList.remove('hidden');
+    leg.innerHTML = `<span class="text-xs font-bold">Zones:</span>` +
+      zones.map((z) => `
+        <span class="aquapilot-zone-chip">
+          <span class="aquapilot-zone-swatch" style="background:${escapeHtml(z.color)};"></span>
+          <span>${escapeHtml(z.name)} (${z.node_count})</span>
+        </span>
+      `).join('');
+  }
+
+  function syncZoomDependentLayers() {
+    if (!mapState.map) return;
+    const zoom = mapState.map.getZoom();
+
+    if (mapState.junctionsGroup) {
+      const shouldShowJunctions = mapState.toggles.junctions && zoom >= JUNCTION_MIN_ZOOM;
+      const onMap = mapState.map.hasLayer(mapState.junctionsGroup);
+      if (shouldShowJunctions && !onMap) mapState.junctionsGroup.addTo(mapState.map);
+      if (!shouldShowJunctions && onMap) mapState.map.removeLayer(mapState.junctionsGroup);
+    }
+
+    if (mapState.labelsGroup) {
+      const shouldShowLabels = zoom >= LABEL_MIN_ZOOM;
+      const onMap = mapState.map.hasLayer(mapState.labelsGroup);
+      if (shouldShowLabels && !onMap) mapState.labelsGroup.addTo(mapState.map);
+      if (!shouldShowLabels && onMap) mapState.map.removeLayer(mapState.labelsGroup);
+    }
+  }
+
+  function syncLayerGroupVisibility() {
+    if (!mapState.map) return;
+    const pairs = [
+      [mapState.pipesGroup, mapState.toggles.pipes],
+      [mapState.sourcesGroup, mapState.toggles.sources],
+      [mapState.valvesGroup, mapState.toggles.valves],
+      [mapState.sensorsGroup, mapState.toggles.sensors],
+      [mapState.facilitiesGroup, mapState.toggles.facilities]
+    ];
+    pairs.forEach(([grp, visible]) => {
+      if (!grp) return;
+      const has = mapState.map.hasLayer(grp);
+      if (visible && !has) grp.addTo(mapState.map);
+      if (!visible && has) mapState.map.removeLayer(grp);
+    });
+    syncZoomDependentLayers();
+  }
+
+  function makeAssetIcon(emoji, borderColor) {
+    return window.L.divIcon({
+      className: 'aquapilot-asset-icon',
+      html: `<span style="line-height:1;">${emoji}</span>`,
+      iconSize: [22, 22],
+      iconAnchor: [11, 11],
+      bgPos: borderColor
+    });
+  }
+
+  async function renderOverlayLayers(data, flyTo = false) {
+    if (!mapState.map || typeof window.L === 'undefined') return;
+    ensureLayerGroups();
+    clearPipelineLayers();
+
+    mapState.layersData = data;
+    const gen = mapState.drawGeneration;
+    const renderBadge = document.getElementById('mapRenderModeBadge');
+
+    if (!data || !data.placed || !data.layers) {
+      if (renderBadge) renderBadge.textContent = 'No overlay placed';
+      renderZoneLegend([]);
+      return;
+    }
+
+    const useCanvas = Boolean(data.use_canvas_recommended || (data.pipe_count || 0) > 2000);
+    if (useCanvas && !mapState.canvasRenderer) {
+      mapState.canvasRenderer = window.L.canvas({ padding: 0.5 });
+    }
+    const vectorOpts = useCanvas ? { renderer: mapState.canvasRenderer } : {};
+
+    if (renderBadge) {
+      renderBadge.textContent = useCanvas
+        ? `Canvas Mode (${data.pipe_count} pipes)`
+        : `Vector Mode (${data.pipe_count} pipes)`;
+    }
+    renderZoneLegend(data.zones || []);
+
+    const layers = data.layers;
+    const boundsPts = [];
+
+    // 1. Pipes in chunked animation frames (with white halo contrast)
+    const pipes = layers.pipes?.features || [];
+    const chunkSize = 350;
+    for (let i = 0; i < pipes.length; i += chunkSize) {
+      if (gen !== mapState.drawGeneration) return;
+      const slice = pipes.slice(i, i + chunkSize);
+      slice.forEach((feat) => {
+        const coords = (feat.geometry?.coordinates || []).map(([lon, lat]) => [lat, lon]);
+        if (coords.length < 2) return;
+        boundsPts.push(...coords);
+
+        const props = feat.properties || {};
+        const weight = getPipeWeight(props.diameter_mm);
+        const color = getPipeColor(props);
+
+        // White halo for contrast over street basemaps
+        const halo = window.L.polyline(coords, {
+          ...vectorOpts,
+          color: '#ffffff',
+          weight: weight + 2.6,
+          opacity: mapState.pipeOpacity * 0.85,
+          interactive: false
+        });
+        halo.addTo(mapState.pipesGroup);
+
+        const line = window.L.polyline(coords, {
+          ...vectorOpts,
+          color,
+          weight,
+          opacity: mapState.pipeOpacity
+        });
+        line.bindPopup(() => buildFeaturePopupHtml(props));
+        line.on('click', () => showSelectionDetails(props));
+        line.addTo(mapState.pipesGroup);
+
+        const mid = coords[Math.floor(coords.length / 2)];
+        mapState.featureIndex.set(String(props.id).toLowerCase(), {
+          layer: line,
+          latlng: mid,
+          props
+        });
+
+        // Pipe ID label (hidden until zoom >= 16)
+        if (!useCanvas && coords.length >= 2) {
+          const lbl = window.L.tooltip({
+            permanent: true,
+            direction: 'center',
+            className: 'aquapilot-pipe-label'
+          }).setLatLng(mid).setContent(escapeHtml(props.id));
+          lbl.addTo(mapState.labelsGroup);
+        }
+      });
+
+      if (i + chunkSize < pipes.length) {
+        await new Promise((r) => window.requestAnimationFrame(r));
+      }
+    }
+    if (gen !== mapState.drawGeneration) return;
+
+    // 2. Junctions (shown when zoomed in >= 14, rendered on Canvas if large)
+    const junctions = layers.junctions?.features || [];
+    for (let i = 0; i < junctions.length; i += 500) {
+      if (gen !== mapState.drawGeneration) return;
+      junctions.slice(i, i + 500).forEach((feat) => {
+        const [lon, lat] = feat.geometry?.coordinates || [];
+        if (lat == null || lon == null) return;
+        const props = feat.properties || {};
+        const color = mapState.toggles.zones && props.zone_color ? props.zone_color : '#0369a1';
+        const dot = window.L.circleMarker([lat, lon], {
+          ...vectorOpts,
+          radius: 3.5,
+          color: '#ffffff',
+          weight: 1.2,
+          fillColor: color,
+          fillOpacity: mapState.pipeOpacity
+        });
+        dot.bindPopup(() => buildFeaturePopupHtml(props));
+        dot.on('click', () => showSelectionDetails(props));
+        dot.addTo(mapState.junctionsGroup);
+        mapState.featureIndex.set(String(props.id).toLowerCase(), {
+          layer: dot,
+          latlng: [lat, lon],
+          props
+        });
+      });
+      if (i + 500 < junctions.length) {
+        await new Promise((r) => window.requestAnimationFrame(r));
+      }
+    }
+    if (gen !== mapState.drawGeneration) return;
+
+    // 3. Reservoirs, Tanks, Pumps
+    (layers.sources?.features || []).forEach((feat) => {
+      const [lon, lat] = feat.geometry?.coordinates || [];
+      if (lat == null || lon == null) return;
+      const props = feat.properties || {};
+      const icon = makeAssetIcon(props.feature_type === 'reservoir' ? '🟦' : '🛢️', '#1d4ed8');
+      const m = window.L.marker([lat, lon], { icon });
+      m.bindPopup(() => buildFeaturePopupHtml(props));
+      m.on('click', () => showSelectionDetails(props));
+      m.addTo(mapState.sourcesGroup);
+      mapState.featureIndex.set(String(props.id).toLowerCase(), { layer: m, latlng: [lat, lon], props });
+    });
+
+    (layers.pumps?.features || []).forEach((feat) => {
+      const [lon, lat] = feat.geometry?.coordinates || [];
+      if (lat == null || lon == null) return;
+      const props = feat.properties || {};
+      const m = window.L.marker([lat, lon], { icon: makeAssetIcon('⚙️', '#7c3aed') });
+      m.bindPopup(() => buildFeaturePopupHtml(props));
+      m.on('click', () => showSelectionDetails(props));
+      m.addTo(mapState.sourcesGroup);
+    });
+
+    // 4. Valves
+    (layers.valves?.features || []).forEach((feat) => {
+      const [lon, lat] = feat.geometry?.coordinates || [];
+      if (lat == null || lon == null) return;
+      const props = feat.properties || {};
+      const m = window.L.marker([lat, lon], { icon: makeAssetIcon('🔧', '#d97706') });
+      m.bindPopup(() => buildFeaturePopupHtml(props));
+      m.on('click', () => showSelectionDetails(props));
+      m.addTo(mapState.valvesGroup);
+      mapState.featureIndex.set(String(props.id).toLowerCase(), { layer: m, latlng: [lat, lon], props });
+    });
+
+    // 5. Sensors
+    (layers.sensors?.features || []).forEach((feat) => {
+      const [lon, lat] = feat.geometry?.coordinates || [];
+      if (lat == null || lon == null) return;
+      const props = feat.properties || {};
+      const m = window.L.marker([lat, lon], { icon: makeAssetIcon('📡', '#0891b2') });
+      m.bindPopup(() => buildFeaturePopupHtml(props));
+      m.on('click', () => showSelectionDetails(props));
+      m.addTo(mapState.sensorsGroup);
+      mapState.featureIndex.set(String(props.id).toLowerCase(), { layer: m, latlng: [lat, lon], props });
+    });
+
+    // 6. Facilities (hospitals, schools, fire stations)
+    (layers.facilities?.features || []).forEach((feat) => {
+      const [lon, lat] = feat.geometry?.coordinates || [];
+      if (lat == null || lon == null) return;
+      const props = feat.properties || {};
+      let emoji = '🏛️';
+      if (props.facility_type === 'hospital') emoji = '🏥';
+      else if (props.facility_type === 'school') emoji = '🏫';
+      else if (props.facility_type === 'fire_station') emoji = '🚒';
+      const m = window.L.marker([lat, lon], { icon: makeAssetIcon(emoji, '#dc2626') });
+      m.bindPopup(() => buildFeaturePopupHtml(props));
+      m.on('click', () => showSelectionDetails(props));
+      m.addTo(mapState.facilitiesGroup);
+      mapState.featureIndex.set(String(props.id).toLowerCase(), { layer: m, latlng: [lat, lon], props });
+    });
+
+    if (boundsPts.length > 0) {
+      mapState.networkBounds = window.L.latLngBounds(boundsPts);
+      if (flyTo) {
+        mapState.map.fitBounds(mapState.networkBounds, { padding: [32, 32], maxZoom: 16 });
+      }
+    } else if (data.bbox) {
+      mapState.networkBounds = window.L.latLngBounds(
+        [data.bbox.south, data.bbox.west],
+        [data.bbox.north, data.bbox.east]
+      );
+    }
+
+    syncLayerGroupVisibility();
+  }
+
+  async function fetchAndRenderLayers(flyTo = false) {
+    if (!mapState.map) return;
+    let url = '/api/map/layers';
+    if (mapState.mode !== 'wgs84_direct' && mapState.draftBbox) {
+      const bb = mapState.draftBbox;
+      const params = new URLSearchParams({
+        south: String(bb.south),
+        north: String(bb.north),
+        west: String(bb.west),
+        east: String(bb.east),
+        scale_multiplier: String(mapState.scaleMultiplier || 1.0),
+        rotation_deg: String(mapState.rotationDeg || 0.0)
+      });
+      url = `/api/map/layers?${params.toString()}`;
+    }
+
+    try {
+      const res = await fetch(url);
+      if (!res.ok) return;
+      const data = await res.json();
+      await renderOverlayLayers(data, flyTo);
+    } catch (_) {
+      // Keep page resilient on transient network errors
+    }
+  }
+
+  function scheduleLayersRefresh(delayMs = 220) {
+    if (mapState.fetchDebounceTimer) clearTimeout(mapState.fetchDebounceTimer);
+    mapState.fetchDebounceTimer = setTimeout(() => {
+      fetchAndRenderLayers(false);
+    }, delayMs);
+  }
+
+  function searchFeatureById() {
+    const input = document.getElementById('mapFeatureSearchInput');
+    const q = (input ? input.value : '').trim().toLowerCase();
+    if (!q) {
+      setStatus('Enter a pipe, node, valve, or facility ID to locate.', 'warning');
+      return;
+    }
+    if (!mapState.featureIndex.size) {
+      setStatus('Place the network on the map first before searching features.', 'warning');
+      return;
+    }
+
+    let match = mapState.featureIndex.get(q);
+    if (!match) {
+      for (const [k, v] of mapState.featureIndex.entries()) {
+        if (k.includes(q)) {
+          match = v;
+          break;
+        }
+      }
+    }
+
+    if (!match) {
+      setStatus(`No pipe, node, valve, or facility matched "${q}".`, 'warning');
+      return;
+    }
+
+    if (mapState.highlightGroup) {
+      mapState.highlightGroup.clearLayers();
+      window.L.circleMarker(match.latlng, {
+        radius: 14,
+        color: '#ef4444',
+        weight: 3,
+        fillOpacity: 0.15
+      }).addTo(mapState.highlightGroup);
+    }
+
+    if (mapState.map) {
+      const targetZoom = Math.max(mapState.map.getZoom(), LABEL_MIN_ZOOM);
+      mapState.map.setView(match.latlng, targetZoom, { animate: true });
+      setTimeout(() => {
+        if (match.layer && typeof match.layer.openPopup === 'function') {
+          match.layer.openPopup(match.latlng);
+        }
+      }, 150);
+    }
+    showSelectionDetails(match.props);
+    setStatus(`Located ${match.props.feature_type}: ${match.props.id}`, 'success');
+  }
+
+  function zoomToNetwork() {
+    if (!mapState.map) return;
+    if (mapState.networkBounds) {
+      mapState.map.fitBounds(mapState.networkBounds, { padding: [32, 32], maxZoom: 16 });
+    } else if (mapState.draftBbox) {
+      const bb = mapState.draftBbox;
+      mapState.map.fitBounds([[bb.south, bb.west], [bb.north, bb.east]], { padding: [32, 32], maxZoom: 16 });
+    } else {
+      setStatus('No network placement found yet to zoom to.', 'info');
+    }
+  }
+
   async function loadPlacementState(flyIfSaved = true) {
     try {
       const res = await fetch('/api/map/placement');
@@ -414,6 +925,7 @@
         updatePlacementUIState();
         renderPlacementLayers(flyIfSaved);
         setStatus(`Native WGS84 coordinates detected for ${mapState.networkName}.`, 'success');
+        await fetchAndRenderLayers(flyIfSaved);
       } else if (data.saved && data.bbox) {
         mapState.draftBbox = { ...data.bbox };
         mapState.initialDraftBbox = { ...data.bbox };
@@ -421,6 +933,7 @@
         mapState.rotationDeg = Number(data.transform?.rotation_deg || 0.0);
         updatePlacementUIState();
         renderPlacementLayers(flyIfSaved);
+        await fetchAndRenderLayers(flyIfSaved);
       } else {
         mapState.draftBbox = null;
         mapState.initialDraftBbox = null;
@@ -428,6 +941,7 @@
         mapState.rotationDeg = 0.0;
         updatePlacementUIState();
         renderPlacementLayers(false);
+        clearPipelineLayers();
         setStatus(`No saved placement yet for "${mapState.networkName}". Search an area or click "Fit Here" to place.`, 'info');
       }
     } catch (err) {
@@ -467,6 +981,7 @@
       mapState.placement = data;
       mapState.initialDraftBbox = { ...data.bbox };
       updatePlacementUIState();
+      await fetchAndRenderLayers(false);
       setStatus(`Saved placement for ${mapState.networkName} v${mapState.networkVersion}.`, 'success');
     } catch (err) {
       setStatus(err.message || 'Failed to save placement.', 'error');
@@ -491,6 +1006,12 @@
         zoomControl: true
       });
       applyBasemapLayer();
+      ensureLayerGroups();
+
+      mapState.map.on('zoomend', () => {
+        if (mapState.zoomDebounceTimer) clearTimeout(mapState.zoomDebounceTimer);
+        mapState.zoomDebounceTimer = setTimeout(syncZoomDependentLayers, 120);
+      });
 
       mapState.map.on('click', (e) => {
         if (!mapState.drawMode) return;
@@ -518,6 +1039,7 @@
           mapState.rotationDeg = 0.0;
           updatePlacementUIState();
           renderPlacementLayers(false);
+          scheduleLayersRefresh(50);
           setStatus('Placement rectangle drawn. Drag handles/sliders to fine-tune, then click Save Placement.', 'success');
         }
       });
@@ -593,7 +1115,7 @@
     box.innerHTML = `<span class="text-xs text-muted">Matches:</span>` +
       results.map((r, idx) => `
         <button type="button" class="btn btn-xs btn-outline" data-geo-idx="${idx}">
-          ${r.display_name.split(',').slice(0, 2).join(',')}
+          ${escapeHtml(r.display_name.split(',').slice(0, 2).join(','))}
         </button>
       `).join('');
 
@@ -619,6 +1141,7 @@
       mapState.rotationDeg = 0.0;
       updatePlacementUIState();
       renderPlacementLayers(false);
+      scheduleLayersRefresh(50);
     }
 
     if (mapState.map && typeof window.L !== 'undefined') {
@@ -636,7 +1159,7 @@
     const basemapSelect = document.getElementById('mapBasemapSelect');
     const hideBtn = document.getElementById('mapToggleHideBtn');
 
-    // Phase 3 placement controls
+    // Placement controls
     const fitHereBtn = document.getElementById('mapFitHereBtn');
     const drawBoxBtn = document.getElementById('mapDrawBoxBtn');
     const scaleSlider = document.getElementById('mapScaleSlider');
@@ -645,6 +1168,14 @@
     const rotVal = document.getElementById('mapRotationVal');
     const resetBtn = document.getElementById('mapPlacementResetBtn');
     const saveBtn = document.getElementById('mapSavePlacementBtn');
+
+    // Phase 4 layer & search controls
+    const pipeOpacitySlider = document.getElementById('mapPipeOpacity');
+    const pipeOpacityVal = document.getElementById('mapPipeOpacityVal');
+    const featSearchInput = document.getElementById('mapFeatureSearchInput');
+    const featSearchBtn = document.getElementById('mapFeatureSearchBtn');
+    const zoomNetBtn = document.getElementById('mapZoomNetworkBtn');
+    const resetViewBtn = document.getElementById('mapResetMapViewBtn');
 
     if (searchBtn) searchBtn.addEventListener('click', runAreaSearch);
     if (searchInput) {
@@ -663,6 +1194,17 @@
         if (opacityVal) opacityVal.textContent = `${pct}%`;
         if (mapState.tileLayer && !mapState.isMapHidden) {
           mapState.tileLayer.setOpacity(mapState.tileOpacity);
+        }
+      });
+    }
+
+    if (pipeOpacitySlider) {
+      pipeOpacitySlider.addEventListener('input', () => {
+        const pct = parseInt(pipeOpacitySlider.value, 10);
+        mapState.pipeOpacity = isNaN(pct) ? 0.90 : pct / 100.0;
+        if (pipeOpacityVal) pipeOpacityVal.textContent = `${pct}%`;
+        if (mapState.layersData) {
+          renderOverlayLayers(mapState.layersData, false);
         }
       });
     }
@@ -704,6 +1246,7 @@
         mapState.rotationDeg = 0.0;
         updatePlacementUIState();
         renderPlacementLayers(false);
+        scheduleLayersRefresh(50);
         setStatus('Placed fit-to-area box in current view. Drag handles or adjust sliders, then Save Placement.', 'info');
       });
     }
@@ -724,6 +1267,7 @@
         mapState.scaleMultiplier = isNaN(pct) ? 1.0 : pct / 100.0;
         if (scaleVal) scaleVal.textContent = `${mapState.scaleMultiplier.toFixed(2)}x`;
         updatePlacementOverlayGeometryOnly();
+        scheduleLayersRefresh(220);
       });
     }
 
@@ -733,6 +1277,7 @@
         mapState.rotationDeg = isNaN(deg) ? 0.0 : deg;
         if (rotVal) rotVal.textContent = `${Math.round(mapState.rotationDeg)}°`;
         updatePlacementOverlayGeometryOnly();
+        scheduleLayersRefresh(220);
       });
     }
 
@@ -749,11 +1294,54 @@
         }
         updatePlacementUIState();
         renderPlacementLayers(true);
+        scheduleLayersRefresh(50);
         setStatus('Placement reset.', 'info');
       });
     }
 
     if (saveBtn) saveBtn.addEventListener('click', saveCurrentPlacement);
+
+    if (featSearchBtn) featSearchBtn.addEventListener('click', searchFeatureById);
+    if (featSearchInput) {
+      featSearchInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          searchFeatureById();
+        }
+      });
+    }
+
+    if (zoomNetBtn) zoomNetBtn.addEventListener('click', zoomToNetwork);
+    if (resetViewBtn) resetViewBtn.addEventListener('click', () => {
+      if (mapState.highlightGroup) mapState.highlightGroup.clearLayers();
+      if (mapState.networkBounds || mapState.draftBbox) {
+        zoomToNetwork();
+      } else if (mapState.map) {
+        mapState.map.setView([20.5937, 78.9629], 5);
+      }
+    });
+
+    const toggleMapping = [
+      ['mapTogglePipes', 'pipes'],
+      ['mapToggleJunctions', 'junctions'],
+      ['mapToggleSources', 'sources'],
+      ['mapToggleValves', 'valves'],
+      ['mapToggleSensors', 'sensors'],
+      ['mapToggleFacilities', 'facilities'],
+      ['mapToggleZones', 'zones']
+    ];
+    toggleMapping.forEach(([id, key]) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.addEventListener('change', () => {
+        mapState.toggles[key] = Boolean(el.checked);
+        if (key === 'zones' && mapState.layersData) {
+          renderOverlayLayers(mapState.layersData, false);
+        } else {
+          syncLayerGroupVisibility();
+        }
+      });
+    });
 
     window.addEventListener('online', () => setOfflineTileWarning(false));
     window.addEventListener('offline', () => setOfflineTileWarning(true, '⚠️ Map tiles need internet'));
@@ -796,16 +1384,17 @@
             <div>
               <h3 style="margin:0;">🌍 Real-World Map View</h3>
               <p class="text-xs text-muted" style="margin:3px 0 0 0;">
-                Place the active pipeline network onto any area, fine-tune scale & rotation, or switch basemaps.
+                Place the active pipeline network onto any area, inspect live pipes/sensors/valves, or toggle zones.
               </p>
             </div>
             <div class="aquapilot-map-badges">
               <span id="mapTileOfflineBadge" class="badge badge-warning hidden">⚠️ Map tiles need internet</span>
+              <span id="mapRenderModeBadge" class="badge badge-subtle">Ready</span>
               <span id="mapPlacementInfoBadge" class="badge badge-outline">Loading network...</span>
             </div>
           </div>
 
-          <!-- Approximate Placement Legal / Engineering Disclaimer -->
+          <!-- Approximate Placement Disclaimer -->
           <div id="mapApproxDisclaimer" class="aquapilot-map-disclaimer">
             <span>⚠️ <strong>${APPROX_DISCLAIMER}</strong></span>
           </div>
@@ -825,13 +1414,16 @@
               </select>
 
               <label class="text-xs font-bold" for="mapTileOpacity">Map Opacity: <span id="mapTileOpacityVal">${defaultPct}%</span></label>
-              <input type="range" id="mapTileOpacity" min="0" max="100" value="${defaultPct}" style="width:100px;">
+              <input type="range" id="mapTileOpacity" min="0" max="100" value="${defaultPct}" style="width:90px;">
+
+              <label class="text-xs font-bold" for="mapPipeOpacity">Pipe Opacity: <span id="mapPipeOpacityVal">90%</span></label>
+              <input type="range" id="mapPipeOpacity" min="15" max="100" value="90" style="width:90px;">
 
               <button type="button" id="mapToggleHideBtn" class="btn btn-outline btn-sm">🙈 Hide map</button>
             </div>
           </div>
 
-          <!-- Phase 3: Placement Fine-Tune & Save Toolbar -->
+          <!-- Placement Fine-Tune & Save Toolbar -->
           <div class="aquapilot-placement-bar">
             <div id="mapPlacementEditControls" class="aquapilot-placement-controls">
               <button type="button" id="mapFitHereBtn" class="btn btn-outline btn-sm">📐 Fit Here</button>
@@ -839,12 +1431,12 @@
 
               <label class="aquapilot-slider-pair" for="mapScaleSlider">
                 Scale: <span id="mapScaleVal">1.00x</span>
-                <input type="range" id="mapScaleSlider" min="25" max="300" value="100" style="width:85px;">
+                <input type="range" id="mapScaleSlider" min="25" max="300" value="100" style="width:80px;">
               </label>
 
               <label class="aquapilot-slider-pair" for="mapRotationSlider">
                 Rotate: <span id="mapRotationVal">0°</span>
-                <input type="range" id="mapRotationSlider" min="-180" max="180" value="0" style="width:85px;">
+                <input type="range" id="mapRotationSlider" min="-180" max="180" value="0" style="width:80px;">
               </label>
 
               <button type="button" id="mapPlacementResetBtn" class="btn btn-outline btn-sm">↺ Reset</button>
@@ -853,11 +1445,35 @@
             <span id="mapPlacementReadOnlyNote" class="text-xs text-muted hidden"></span>
           </div>
 
+          <!-- Phase 4: Layers Toggle & Feature Search Bar -->
+          <div class="aquapilot-layers-bar">
+            <div class="aquapilot-layer-toggles">
+              <label><input type="checkbox" id="mapTogglePipes" checked> Pipes</label>
+              <label><input type="checkbox" id="mapToggleJunctions" checked> Junctions (zoom ≥14)</label>
+              <label><input type="checkbox" id="mapToggleSources" checked> Tanks/Pumps</label>
+              <label><input type="checkbox" id="mapToggleValves" checked> Valves</label>
+              <label><input type="checkbox" id="mapToggleSensors" checked> Sensors</label>
+              <label><input type="checkbox" id="mapToggleFacilities" checked> Facilities</label>
+              <label><input type="checkbox" id="mapToggleZones"> Zone Colours</label>
+            </div>
+
+            <div class="aquapilot-feature-search">
+              <input type="text" id="mapFeatureSearchInput" class="input-text input-sm" placeholder="Find Pipe / Node ID..." style="width:150px;">
+              <button type="button" id="mapFeatureSearchBtn" class="btn btn-outline btn-sm">Find</button>
+              <button type="button" id="mapZoomNetworkBtn" class="btn btn-outline btn-sm">🎯 Zoom to network</button>
+              <button type="button" id="mapResetMapViewBtn" class="btn btn-outline btn-sm">🏠 Reset view</button>
+            </div>
+          </div>
+
+          <div id="mapZoneLegend" class="aquapilot-zone-legend hidden"></div>
           <div id="mapSearchResults" class="aquapilot-map-results hidden"></div>
           <div id="mapStatusBanner" class="aquapilot-map-status hidden"></div>
 
           <!-- Leaflet Canvas Box (explicit height, strictly bounded z-index) -->
           <div id="mapLeafletCanvas" class="aquapilot-map-canvas-box"></div>
+
+          <!-- Selected Pipe/Node Details Panel -->
+          <div id="mapSelectionDetails" class="aquapilot-selection-card hidden"></div>
 
           <div id="mapAttributionBar" class="aquapilot-map-footer text-xs text-muted">
             Basemap Attribution: ${config?.attribution || '&copy; OpenStreetMap contributors'}
