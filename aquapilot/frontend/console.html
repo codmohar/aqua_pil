@@ -350,6 +350,14 @@ Does NOT load heavy front-end frameworks like React or build pipelines.
               <div id="schematicLayoutBanner" class="layout-banner hidden">ℹ️ Schematic layout (no location data in file)</div>
             </div>
             <div class="schematic-toolbar">
+              <div id="twinMapToggleGroup" class="hidden" style="display:inline-flex; gap:4px; align-items:center;">
+                <button type="button" class="btn btn-xs btn-primary" id="twinModeMapBtn" onclick="window.setTwinSchematicViewMode && window.setTwinSchematicViewMode('map')">🗺️ Map</button>
+                <button type="button" class="btn btn-xs btn-outline" id="twinModeSvgBtn" onclick="window.setTwinSchematicViewMode && window.setTwinSchematicViewMode('svg')">⚡ Schematic</button>
+                <select id="twinBasemapSelect" class="input-sm" style="height:26px; padding:0 6px; font-size:12px;" onchange="window.setTwinBasemapStyle && window.setTwinBasemapStyle(this.value)">
+                  <option value="streets">Streets</option>
+                  <option value="satellite">Satellite</option>
+                </select>
+              </div>
               <div class="search-box">
                 <input type="text" id="networkSearchInput" placeholder="Find pipe or node ID..." oninput="searchNetworkElement(this.value)">
                 <button class="btn btn-xs btn-outline" onclick="clearNetworkSearch()" title="Clear">✕</button>
@@ -370,12 +378,13 @@ Does NOT load heavy front-end frameworks like React or build pipelines.
             </div>
           </div>
           <div class="svg-container" id="svgContainer" style="position:relative; width:100%; height:550px; background:#0b1120; overflow:hidden;">
+            <div id="twinLeafletCanvas" class="hidden" style="position:absolute; inset:0; width:100%; height:100%; z-index:4;"></div>
             <svg id="networkSvg" viewBox="0 0 1000 650" preserveAspectRatio="xMidYMid meet" style="width:100%; height:100%;">
               <!-- Rendered dynamically as high-performance interactive SVG -->
             </svg>
-            <div id="svgTooltip" class="svg-tooltip hidden"></div>
+            <div id="svgTooltip" class="svg-tooltip hidden" style="z-index:650;"></div>
             <!-- Element Details Inspector Pill -->
-            <div id="elementInspectorCard" class="element-inspector hidden">
+            <div id="elementInspectorCard" class="element-inspector hidden" style="z-index:650;">
               <div class="inspector-header">
                 <strong id="inspectorTitle">Pipe Inspection</strong>
                 <button class="btn-close-sm" onclick="closeElementInspector()">✕</button>
@@ -659,7 +668,7 @@ Does NOT load heavy front-end frameworks like React or build pipelines.
               fetch('/api/reports/config').then(function(r) { return r.ok ? r.json() : null; }).then(function(c) {
                 if (c && c.enabled) {
                   var s = document.createElement('script');
-                  s.src = '/static/report.js?v=20261201b';
+                  s.src = '/static/report.js?v=20261202a';
                   document.body.appendChild(s);
                 }
               }).catch(function() {});
@@ -1552,7 +1561,7 @@ Does NOT load heavy front-end frameworks like React or build pipelines.
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261201d"></script>
+  <script src="/static/app.js?v=20261202a"></script>
   <script>
     (function () {
       fetch('/api/map/config').then(r => r.ok ? r.json() : { enabled: false }).then(cfg => {
@@ -1561,10 +1570,10 @@ Does NOT load heavy front-end frameworks like React or build pipelines.
         if (btn) btn.classList.remove('hidden');
         const link = document.createElement('link');
         link.rel = 'stylesheet';
-        link.href = '/static/map.css';
+        link.href = '/static/map.css?v=20261202a';
         document.head.appendChild(link);
         const s = document.createElement('script');
-        s.src = '/static/map.js';
+        s.src = '/static/map.js?v=20261202a';
         s.onload = () => { if (window.initAquaMapView) window.initAquaMapView(cfg); };
         document.body.appendChild(s);
       }).catch(() => {});

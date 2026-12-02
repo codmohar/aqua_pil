@@ -451,6 +451,7 @@ async function loadNetworkTopology() {
     state.topology = await res.json();
     drawNetworkSvg(state.topology);
     populateBurstPipesDropdown();
+    if (typeof window.reloadTwinMapNetwork === 'function') window.reloadTwinMapNetwork();
   } catch (err) {
     console.error('Topology load error:', err);
   }
@@ -610,7 +611,14 @@ function handlePipeClick(pipeId) {
   if (select) {
     select.value = pipeId;
   }
-  setBurstMode('pipe');
+  const mapSelect = document.getElementById('mapBurstPipeSelect');
+  if (mapSelect) {
+    mapSelect.value = pipeId;
+  }
+  setBurstMode('click');
+  if (typeof window.highlightTwinMapPipe === 'function') {
+    window.highlightTwinMapPipe(pipeId);
+  }
 
   // Highlight selected pipe in gold/amber
   document.querySelectorAll('#viewportGroup line').forEach(l => {
@@ -691,11 +699,19 @@ function updateViewportTransform() {
 }
 
 function zoomSchematic(factor) {
+  if (typeof window.isTwinMapModeActive === 'function' && window.isTwinMapModeActive()) {
+    window.zoomTwinMap(factor);
+    return;
+  }
   panZoom.scale = Math.max(0.3, Math.min(6.0, panZoom.scale * factor));
   updateViewportTransform();
 }
 
 function resetSchematicView() {
+  if (typeof window.isTwinMapModeActive === 'function' && window.isTwinMapModeActive()) {
+    window.resetTwinMapView();
+    return;
+  }
   panZoom.scale = 1.0;
   panZoom.panX = 0;
   panZoom.panY = 0;
@@ -710,8 +726,10 @@ function searchNetworkElement(query) {
 
   if (foundNode) {
     inspectElement('node', foundNode.id);
+    if (typeof window.searchTwinMapFeature === 'function') window.searchTwinMapFeature(foundNode.id);
   } else if (foundLink) {
     inspectElement('pipe', foundLink.id);
+    if (typeof window.searchTwinMapFeature === 'function') window.searchTwinMapFeature(foundLink.id);
   }
 }
 
@@ -1264,8 +1282,9 @@ async function executeBurstTrigger() {
     // Populate Top-3 Candidates Table & Reveal Ground Truth
     populateCandidatesTable(data.blind_candidates, primePipe, data.reveal);
 
-    // Refresh Incident Queue in background
+    // Refresh Incident Queue & Digital Twin Map alerts in background
     if (typeof loadIncidentsQueue === 'function') loadIncidentsQueue();
+    if (typeof window.refreshTwinMapAlerts === 'function') window.refreshTwinMapAlerts();
 
   } catch (err) {
     console.error('Burst trigger error:', err);
@@ -1365,6 +1384,8 @@ async function resetSimulationToBaseline() {
     if (headerText) headerText.textContent = 'System Normal — All Pipes Pressurised';
     if (headerIcon) headerIcon.textContent = '🟢';
 
+    if (typeof window.clearTwinMapAlerts === 'function') window.clearTwinMapAlerts();
+    else if (typeof window.refreshTwinMapAlerts === 'function') window.refreshTwinMapAlerts();
     alert('Simulation reset to nominal baseline state.');
   } catch (err) {
     console.error('Reset simulation error:', err);
@@ -3871,4 +3892,17 @@ async function submitCreateUser() {
     alert('Error creating user: ' + err.message);
   }
 }
+
+// Shortcut invoked from Digital Twin real-world map pipe popup
+window.triggerBurstFromMapPipe = async function triggerBurstFromMapPipe(pipeId) {
+  if (!pipeId) return;
+  const select = document.getElementById('burstPipeSelect');
+  if (select && Array.from(select.options).some(o => o.value === String(pipeId))) {
+    select.value = String(pipeId);
+  }
+  setBurstMode('click');
+  if (typeof handlePipeClick === 'function') handlePipeClick(pipeId);
+  await executeBurstTrigger();
+};
+
 

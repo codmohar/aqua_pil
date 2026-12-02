@@ -1666,6 +1666,7 @@
       mapState.initialDraftBbox = { ...data.bbox };
       updatePlacementUIState();
       await fetchAndRenderLayers(false);
+      if (typeof loadAndDrawTwinLayers === 'function') loadAndDrawTwinLayers(true);
       setStatus(`Saved placement for ${mapState.networkName} v${mapState.networkVersion}.`, 'success');
     } catch (err) {
       setStatus(err.message || 'Failed to save placement.', 'error');
@@ -2297,6 +2298,8 @@
       setupPanelControls();
       observeTabActivation();
       mapState.initialized = true;
+      // Merge Real-World Map directly into Digital Twin's Pipe Network Schematic card
+      initTwinEmbeddedMap();
     } catch (err) {
       root.innerHTML = `
         <div class="aquapilot-map-error">
@@ -2305,4 +2308,460 @@
       `;
     }
   };
+
+  // =========================================================================
+  // MERGED DIGITAL TWIN EMBEDDED REAL-WORLD MAP (#twinLeafletCanvas)
+  // =========================================================================
+  const twinState = {
+    viewMode: 'map', // 'map' | 'svg'
+    basemapStyle: 'streets',
+    map: null,
+    tileLayer: null,
+    pipesGroup: null,
+    junctionsGroup: null,
+    sourcesGroup: null,
+    valvesGroup: null,
+    sensorsGroup: null,
+    facilitiesGroup: null,
+    labelsGroup: null,
+    alertGroup: null,
+    pipeEntries: [],
+    featureIndex: new Map(),
+    bounds: null,
+    selectedPipeId: null,
+    burstPipeSet: new Set(),
+    suspectedPipeSet: new Set(),
+    observer: null,
+  };
+
+  window.isTwinMapModeActive = function isTwinMapModeActive() {
+    return twinState.viewMode === 'map' && !!twinState.map;
+  };
+
+  function applyTwinBasemap() {
+    if (!twinState.map || typeof window.L === 'undefined') return;
+    if (twinState.tileLayer) {
+      twinState.map.removeLayer(twinState.tileLayer);
+      twinState.tileLayer = null;
+    }
+    const basemaps = mapState.config?.basemaps || {};
+    const selected = basemaps[twinState.basemapStyle] || {
+      url: mapState.config?.tile_url || 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+      attribution: mapState.config?.attribution || '&copy; OpenStreetMap contributors',
+    };
+    let failCount = 0;
+    twinState.tileLayer = window.L.tileLayer(selected.url, {
+      maxZoom: 19,
+      opacity: 0.78,
+      attribution: selected.attribution,
+    });
+    twinState.tileLayer.on('tileerror', () => {
+      failCount += 1;
+      if (failCount >= 4 && typeof window.showToast === 'function') {
+        const banner = document.getElementById('schematicLayoutBanner');
+        if (banner) {
+          banner.textContent = '⚠️ Map tiles unavailable offline — overlay still interactive';
+          banner.classList.remove('hidden');
+        }
+      }
+    });
+    twinState.tileLayer.addTo(twinState.map);
+  }
+
+  function ensureTwinGroups() {
+    if (!twinState.map || typeof window.L === 'undefined') return;
+    if (!twinState.pipesGroup) twinState.pipesGroup = window.L.layerGroup().addTo(twinState.map);
+    if (!twinState.junctionsGroup) twinState.junctionsGroup = window.L.layerGroup();
+    if (!twinState.sourcesGroup) twinState.sourcesGroup = window.L.layerGroup().addTo(twinState.map);
+    if (!twinState.valvesGroup) twinState.valvesGroup = window.L.layerGroup().addTo(twinState.map);
+    if (!twinState.sensorsGroup) twinState.sensorsGroup = window.L.layerGroup().addTo(twinState.map);
+    if (!twinState.facilitiesGroup) twinState.facilitiesGroup = window.L.layerGroup().addTo(twinState.map);
+    if (!twinState.labelsGroup) twinState.labelsGroup = window.L.layerGroup();
+    if (!twinState.alertGroup) twinState.alertGroup = window.L.layerGroup().addTo(twinState.map);
+  }
+
+  function syncTwinZoomLayers() {
+    if (!twinState.map) return;
+    const z = twinState.map.getZoom();
+    if (twinState.junctionsGroup) {
+      const has = twinState.map.hasLayer(twinState.junctionsGroup);
+      if (z >= JUNCTION_MIN_ZOOM && !has) twinState.junctionsGroup.addTo(twinState.map);
+      if (z < JUNCTION_MIN_ZOOM && has) twinState.map.removeLayer(twinState.junctionsGroup);
+    }
+    if (twinState.labelsGroup) {
+      const hasL = twinState.map.hasLayer(twinState.labelsGroup);
+      if (z >= LABEL_MIN_ZOOM && !hasL) twinState.labelsGroup.addTo(twinState.map);
+      if (z < LABEL_MIN_ZOOM && hasL) twinState.map.removeLayer(twinState.labelsGroup);
+    }
+  }
+
+  function styleTwinPipes() {
+    if (!twinState.map || typeof window.L === 'undefined') return;
+    if (twinState.alertGroup) twinState.alertGroup.clearLayers();
+    twinState.pipeEntries.forEach((entry) => {
+      const pid = String(entry.id);
+      const isBurst = twinState.burstPipeSet.has(pid) || twinState.suspectedPipeSet.has(pid);
+      const isSelected = twinState.selectedPipeId && String(twinState.selectedPipeId) === pid;
+      let color = '#0284c7';
+      let weight = entry.baseWeight;
+      if (entry.props.feature_type === 'pump') color = '#7c3aed';
+      else if (entry.props.feature_type === 'valve') color = '#d97706';
+      if (isSelected) {
+        color = '#f59e0b';
+        weight = Math.max(entry.baseWeight + 1.8, 4.8);
+      }
+      if (isBurst) {
+        color = '#dc2626';
+        weight = Math.max(entry.baseWeight + 2.4, 5.8);
+      }
+      entry.line.setStyle({ color, weight, opacity: 0.92 });
+      const el = typeof entry.line.getElement === 'function' ? entry.line.getElement() : null;
+      if (el && el.classList) {
+        el.classList.toggle('aquapilot-burst-pipe', isBurst);
+      }
+      if (isBurst && entry.mid) {
+        const beacon = window.L.divIcon({
+          className: 'aquapilot-burst-beacon',
+          html: '🚨',
+          iconSize: [28, 28],
+          iconAnchor: [14, 14],
+        });
+        window.L.marker(entry.mid, { icon: beacon, interactive: false }).addTo(twinState.alertGroup);
+      }
+    });
+  }
+
+  function buildTwinPipePopup(props) {
+    const base = buildFeaturePopupHtml(props);
+    if ((props.feature_type || 'pipe') === 'pipe' && mapState.config?.can_edit) {
+      const pidAttr = escapeHtml(props.id).replace(/'/g, "\\'");
+      return `${base}
+        <div style="margin-top:8px; display:flex; gap:6px;">
+          <button type="button" class="btn btn-danger btn-xs" style="width:100%;" onclick="window.triggerBurstFromMapPipe && window.triggerBurstFromMapPipe('${pidAttr}')">
+            💥 Trigger Burst on Pipe ${escapeHtml(props.id)}
+          </button>
+        </div>`;
+    }
+    return base;
+  }
+
+  async function refreshTwinMapAlertsImpl() {
+    if (!twinState.map) return;
+    try {
+      const [incRes, liveRes] = await Promise.all([fetch('/api/incidents'), fetch('/api/sensors/live')]);
+      const incList = incRes.ok ? await incRes.json() : [];
+      const liveSnap = liveRes.ok ? await liveRes.json() : null;
+      const newBursts = new Set();
+      const newSuspected = new Set();
+      (liveSnap?.clock_state?.active_bursts || []).forEach((b) => {
+        if (b?.pipe_id) newBursts.add(String(b.pipe_id));
+      });
+      (Array.isArray(incList) ? incList : []).forEach((inc) => {
+        if (String(inc.status || '').toUpperCase() === 'CLOSED') return;
+        if (inc.suspected_pipe_id) newSuspected.add(String(inc.suspected_pipe_id));
+        if (inc.actual_pipe_id) newSuspected.add(String(inc.actual_pipe_id));
+      });
+      const tel = liveSnap?.telemetry || {};
+      const pressures = tel.pressures || {};
+      const flows = tel.flows || {};
+      for (const entry of twinState.featureIndex.values()) {
+        const p = entry.props;
+        if (p.feature_type === 'pipe' && flows[p.id] !== undefined) p.flow_lps = Number(flows[p.id]).toFixed(2);
+        else if ((p.feature_type === 'junction' || p.feature_type === 'tank' || p.feature_type === 'reservoir') && pressures[p.id] !== undefined) {
+          p.pressure_m = Number(pressures[p.id]).toFixed(2);
+        } else if (p.feature_type === 'sensor') {
+          if (p.sensor_kind === 'pressure' && pressures[p.target_id] !== undefined) p.reading = Number(pressures[p.target_id]).toFixed(2);
+          if (p.sensor_kind === 'flow' && flows[p.target_id] !== undefined) p.reading = Number(flows[p.target_id]).toFixed(2);
+        }
+      }
+      twinState.burstPipeSet = newBursts;
+      twinState.suspectedPipeSet = newSuspected;
+      styleTwinPipes();
+    } catch (_) {}
+  }
+
+  async function loadAndDrawTwinLayers(flyTo = true) {
+    if (!twinState.map || typeof window.L === 'undefined') return;
+    ensureTwinGroups();
+    try {
+      const placeRes = await fetch('/api/map/placement');
+      const place = placeRes.ok ? await placeRes.json() : {};
+      const params = new URLSearchParams();
+      if (place.mode === 'wgs84_direct' && place.bbox) {
+        // Native real-world coordinates
+      } else if (place.saved && place.bbox) {
+        params.set('south', place.bbox.south);
+        params.set('north', place.bbox.north);
+        params.set('west', place.bbox.west);
+        params.set('east', place.bbox.east);
+        if (place.transform?.scale_multiplier != null) params.set('scale_multiplier', place.transform.scale_multiplier);
+        if (place.transform?.rotation_deg != null) params.set('rotation_deg', place.transform.rotation_deg);
+      } else {
+        // Default local real-world placement box for schematic-only networks so every pipeline shows on map
+        params.set('south', '12.290');
+        params.set('north', '12.310');
+        params.set('west', '76.625');
+        params.set('east', '76.655');
+      }
+
+      const [layerRes, incRes, liveRes] = await Promise.all([
+        fetch(`/api/map/layers?${params.toString()}`),
+        fetch('/api/incidents'),
+        fetch('/api/sensors/live'),
+      ]);
+      if (!layerRes.ok) return;
+      const data = await layerRes.json();
+      const incList = incRes.ok ? await incRes.json() : [];
+      const liveSnap = liveRes.ok ? await liveRes.json() : null;
+      const newBursts = new Set();
+      const newSuspected = new Set();
+      (liveSnap?.clock_state?.active_bursts || []).forEach((b) => {
+        if (b?.pipe_id) newBursts.add(String(b.pipe_id));
+      });
+      (Array.isArray(incList) ? incList : []).forEach((inc) => {
+        if (String(inc.status || '').toUpperCase() === 'CLOSED') return;
+        if (inc.suspected_pipe_id) newSuspected.add(String(inc.suspected_pipe_id));
+        if (inc.actual_pipe_id) newSuspected.add(String(inc.actual_pipe_id));
+      });
+      twinState.burstPipeSet = newBursts;
+      twinState.suspectedPipeSet = newSuspected;
+
+      [
+        twinState.pipesGroup, twinState.junctionsGroup, twinState.sourcesGroup,
+        twinState.valvesGroup, twinState.sensorsGroup, twinState.facilitiesGroup,
+        twinState.labelsGroup, twinState.alertGroup
+      ].forEach((g) => g && g.clearLayers());
+      twinState.pipeEntries = [];
+      twinState.featureIndex.clear();
+
+      const layers = data.layers || {};
+      const boundsPts = [];
+      const pipeFeatures = (layers.pipes?.features || []).concat(layers.pumps?.features || [], layers.valves?.features || []);
+      const pipes = layers.pipes?.features || [];
+      pipes.forEach((feat) => {
+        if (feat.geometry?.type !== 'LineString') return;
+        const coords = (feat.geometry.coordinates || []).map(([lon, lat]) => [lat, lon]);
+        if (coords.length < 2) return;
+        coords.forEach((c) => boundsPts.push(c));
+        const props = feat.properties || {};
+        const pid = String(props.id || '');
+        const baseWeight = getPipeWeight(props.diameter_mm);
+        const line = window.L.polyline(coords, {
+          color: '#0284c7',
+          weight: baseWeight,
+          opacity: 0.92,
+        });
+        line.bindPopup(() => buildTwinPipePopup(props));
+        line.on('click', () => {
+          if (typeof window.handlePipeClick === 'function') {
+            window.handlePipeClick(pid);
+          } else {
+            window.highlightTwinMapPipe(pid);
+          }
+        });
+        line.addTo(twinState.pipesGroup);
+
+        const mid = coords[Math.floor(coords.length / 2)];
+        twinState.pipeEntries.push({ id: pid, line, props, mid, baseWeight });
+        twinState.featureIndex.set(pid.toLowerCase(), { layer: line, latlng: mid, props });
+
+        if (coords.length >= 2) {
+          window.L.tooltip({
+            permanent: true,
+            direction: 'center',
+            className: 'aquapilot-pipe-label',
+          }).setLatLng(mid).setContent(escapeHtml(pid)).addTo(twinState.labelsGroup);
+        }
+      });
+
+      (layers.junctions?.features || []).forEach((feat) => {
+        const [lon, lat] = feat.geometry?.coordinates || [];
+        if (lat == null || lon == null) return;
+        const props = feat.properties || {};
+        const dot = window.L.circleMarker([lat, lon], {
+          radius: 3.5,
+          color: '#ffffff',
+          weight: 1.2,
+          fillColor: '#0369a1',
+          fillOpacity: 0.9,
+        });
+        dot.bindPopup(() => buildFeaturePopupHtml(props));
+        dot.on('click', () => typeof window.inspectElement === 'function' && window.inspectElement('node', props.id));
+        dot.addTo(twinState.junctionsGroup);
+        twinState.featureIndex.set(String(props.id).toLowerCase(), { layer: dot, latlng: [lat, lon], props });
+      });
+
+      (layers.sources?.features || []).forEach((feat) => {
+        const [lon, lat] = feat.geometry?.coordinates || [];
+        if (lat == null || lon == null) return;
+        const props = feat.properties || {};
+        const m = window.L.marker([lat, lon], { icon: makeAssetIcon(props.feature_type === 'reservoir' ? '🟦' : '🛢️', '#16a34a') });
+        m.bindPopup(() => buildFeaturePopupHtml(props));
+        m.on('click', () => typeof window.inspectElement === 'function' && window.inspectElement('node', props.id));
+        m.addTo(twinState.sourcesGroup);
+        twinState.featureIndex.set(String(props.id).toLowerCase(), { layer: m, latlng: [lat, lon], props });
+      });
+
+      (layers.valves?.features || []).forEach((feat) => {
+        const [lon, lat] = feat.geometry?.coordinates || [];
+        if (lat == null || lon == null) return;
+        const props = feat.properties || {};
+        const m = window.L.marker([lat, lon], { icon: makeAssetIcon('🔧', '#d97706') });
+        m.bindPopup(() => buildFeaturePopupHtml(props));
+        m.addTo(twinState.valvesGroup);
+        twinState.featureIndex.set(String(props.id).toLowerCase(), { layer: m, latlng: [lat, lon], props });
+      });
+
+      (layers.sensors?.features || []).forEach((feat) => {
+        const [lon, lat] = feat.geometry?.coordinates || [];
+        if (lat == null || lon == null) return;
+        const props = feat.properties || {};
+        const m = window.L.marker([lat, lon], { icon: makeAssetIcon('📡', '#7c3aed') });
+        m.bindPopup(() => buildFeaturePopupHtml(props));
+        m.on('click', () => typeof window.inspectElement === 'function' && window.inspectElement('node', props.target_id || props.id));
+        m.addTo(twinState.sensorsGroup);
+        twinState.featureIndex.set(String(props.id).toLowerCase(), { layer: m, latlng: [lat, lon], props });
+      });
+
+      (layers.facilities?.features || []).forEach((feat) => {
+        const [lon, lat] = feat.geometry?.coordinates || [];
+        if (lat == null || lon == null) return;
+        const props = feat.properties || {};
+        const emoji = props.facility_type === 'hospital' ? '🏥' : (props.facility_type === 'fire_station' ? '🚒' : '🏫');
+        const m = window.L.marker([lat, lon], { icon: makeAssetIcon(emoji, '#dc2626') });
+        m.bindPopup(() => buildFeaturePopupHtml(props));
+        m.on('click', () => typeof window.inspectElement === 'function' && window.inspectElement('node', props.node_id || props.id));
+        m.addTo(twinState.facilitiesGroup);
+        twinState.featureIndex.set(String(props.id).toLowerCase(), { layer: m, latlng: [lat, lon], props });
+      });
+
+      if (boundsPts.length > 0) {
+        twinState.bounds = window.L.latLngBounds(boundsPts);
+        if (flyTo) {
+          twinState.map.fitBounds(twinState.bounds, { padding: [26, 26], maxZoom: 16 });
+        }
+      } else if (data.bbox) {
+        twinState.bounds = window.L.latLngBounds([data.bbox.south, data.bbox.west], [data.bbox.north, data.bbox.east]);
+        if (flyTo) twinState.map.fitBounds(twinState.bounds, { padding: [26, 26], maxZoom: 16 });
+      }
+      syncTwinZoomLayers();
+      styleTwinPipes();
+    } catch (_) {}
+  }
+
+  window.setTwinSchematicViewMode = function setTwinSchematicViewMode(mode) {
+    twinState.viewMode = mode === 'svg' ? 'svg' : 'map';
+    const canvas = document.getElementById('twinLeafletCanvas');
+    const mapBtn = document.getElementById('twinModeMapBtn');
+    const svgBtn = document.getElementById('twinModeSvgBtn');
+    const baseSel = document.getElementById('twinBasemapSelect');
+    const showMap = twinState.viewMode === 'map' && !!twinState.map;
+    if (canvas) canvas.classList.toggle('hidden', !showMap);
+    if (mapBtn) mapBtn.className = `btn btn-xs ${showMap ? 'btn-primary' : 'btn-outline'}`;
+    if (svgBtn) svgBtn.className = `btn btn-xs ${!showMap ? 'btn-primary' : 'btn-outline'}`;
+    if (baseSel) baseSel.classList.toggle('hidden', !showMap);
+    if (showMap && twinState.map) {
+      setTimeout(() => {
+        twinState.map.invalidateSize();
+        if (twinState.bounds) twinState.map.fitBounds(twinState.bounds, { padding: [26, 26], maxZoom: 16 });
+      }, 60);
+    }
+  };
+
+  window.setTwinBasemapStyle = function setTwinBasemapStyle(style) {
+    twinState.basemapStyle = style || 'streets';
+    applyTwinBasemap();
+  };
+
+  window.zoomTwinMap = function zoomTwinMap(factor) {
+    if (!twinState.map) return;
+    if (factor > 1) twinState.map.zoomIn();
+    else twinState.map.zoomOut();
+  };
+
+  window.resetTwinMapView = function resetTwinMapView() {
+    if (!twinState.map) return;
+    if (twinState.bounds) {
+      twinState.map.fitBounds(twinState.bounds, { padding: [26, 26], maxZoom: 16 });
+    }
+  };
+
+  window.searchTwinMapFeature = function searchTwinMapFeature(query) {
+    if (!twinState.map || !query) return;
+    const hit = twinState.featureIndex.get(String(query).trim().toLowerCase());
+    if (!hit) return;
+    if (hit.layer && typeof hit.layer.getBounds === 'function') {
+      twinState.map.fitBounds(hit.layer.getBounds(), { padding: [45, 45], maxZoom: 17 });
+    } else if (hit.latlng) {
+      twinState.map.setView(hit.latlng, Math.max(twinState.map.getZoom(), 16), { animate: true });
+    }
+    setTimeout(() => {
+      if (hit.layer && typeof hit.layer.openPopup === 'function') hit.layer.openPopup(hit.latlng);
+    }, 120);
+  };
+
+  window.highlightTwinMapPipe = function highlightTwinMapPipe(pipeId) {
+    twinState.selectedPipeId = pipeId ? String(pipeId) : null;
+    styleTwinPipes();
+  };
+
+  window.refreshTwinMapAlerts = function refreshTwinMapAlerts() {
+    refreshTwinMapAlertsImpl();
+    if (mapState.map) refreshLiveAlerts();
+  };
+
+  window.clearTwinMapAlerts = function clearTwinMapAlerts() {
+    twinState.burstPipeSet.clear();
+    twinState.suspectedPipeSet.clear();
+    twinState.selectedPipeId = null;
+    styleTwinPipes();
+  };
+
+  window.reloadTwinMapNetwork = function reloadTwinMapNetwork() {
+    twinState.selectedPipeId = null;
+    loadAndDrawTwinLayers(true);
+    if (mapState.map) loadPlacementState(true);
+  };
+
+  async function initTwinEmbeddedMap() {
+    const canvasEl = document.getElementById('twinLeafletCanvas');
+    const toggleGroup = document.getElementById('twinMapToggleGroup');
+    if (!canvasEl) return;
+
+    try {
+      await ensureLeafletLoaded();
+      if (toggleGroup) toggleGroup.classList.remove('hidden');
+      canvasEl.classList.remove('hidden');
+
+      if (!twinState.map) {
+        twinState.map = window.L.map(canvasEl, {
+          center: [12.30, 76.64],
+          zoom: 14,
+          preferCanvas: false,
+          zoomControl: false, // Controlled cleanly by schematic +/-/reset buttons
+        });
+        applyTwinBasemap();
+        ensureTwinGroups();
+        twinState.map.on('zoomend', syncTwinZoomLayers);
+      }
+
+      setTimeout(() => { if (twinState.map) twinState.map.invalidateSize(); }, 100);
+      await loadAndDrawTwinLayers(true);
+
+      const twinTab = document.getElementById('tab-twin');
+      if (twinTab && !twinState.observer) {
+        twinState.observer = new MutationObserver(() => {
+          if (twinTab.classList.contains('active') && twinState.viewMode === 'map' && twinState.map) {
+            setTimeout(() => twinState.map.invalidateSize(), 80);
+            refreshTwinMapAlertsImpl();
+          }
+        });
+        twinState.observer.observe(twinTab, { attributes: true, attributeFilter: ['class'] });
+      }
+    } catch (_) {
+      // Fallback cleanly to dark SVG schematic if Leaflet cannot load offline
+      twinState.viewMode = 'svg';
+      canvasEl.classList.add('hidden');
+    }
+  }
 })();

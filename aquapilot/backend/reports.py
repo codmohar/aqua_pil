@@ -1201,10 +1201,24 @@ async def verify_report(report_id: str, payload: dict, user: dict = Depends(_req
         source_user=user["username"]
     )
 
+    final_inc_status = "SUSPECTED"
+    if bool((payload or {}).get("approve_plan")):
+        plan_req = _main.ApprovePlanRequest(
+            plan_type=str((payload or {}).get("plan_type") or "AquaPilot Best Plan"),
+            valves_closed=list((payload or {}).get("valves_closed") or []),
+            water_wasted_lps=float((payload or {}).get("water_wasted_lps") or 0.0),
+            homes_unsupplied=int((payload or {}).get("homes_unsupplied") or 0),
+            min_pressure_m=float((payload or {}).get("min_pressure_m") or 0.5),
+            why_explanation=str((payload or {}).get("why_explanation") or "Approved from Citizen Report Action Plan review."),
+        )
+        _main.approve_plan(inc_id, plan_req, user=user)
+        final_inc_status = "PLAN_APPROVED"
+
     return {
         "status": "verified",
         "report_id": report_id,
         "incident_id": inc_id,
+        "incident_status": final_inc_status,
         "incident_source": "Citizen report",
         "burst_result": burst_res
     }

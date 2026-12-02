@@ -910,7 +910,8 @@
         setPanelNotice(okMsg, "ok");
         await refreshOperatorReports();
         if (typeof window.loadIncidentsQueue === "function") {
-          window.loadIncidentsQueue();
+          opState._skipNextQueueSync = true;
+          try { await window.loadIncidentsQueue(); } finally { opState._skipNextQueueSync = false; }
         }
       } catch (err) {
         setPanelNotice(err.message || "Could not complete action.", "err");
@@ -1034,9 +1035,137 @@
               o.textContent = `${cp.pipe_id} (${cp.reason || cp.zone || ""})`;
               pipeSel.appendChild(o);
             });
+
+            const planPreviewBox = document.createElement("div");
+            planPreviewBox.setAttribute("data-active-plan-box", r.id);
+            planPreviewBox.className = "hidden";
+            planPreviewBox.style.cssText = "width:100%; margin-top:8px; padding:12px; border:1px solid #bfdbfe; border-radius:10px; background:#eff6ff;";
+
+            const planBtn = document.createElement("button");
+            planBtn.type = "button";
+            planBtn.className = "btn btn-primary btn-sm";
+            planBtn.textContent = "📋 View Active Plan";
+            planBtn.addEventListener("click", async () => {
+              if (!planPreviewBox.classList.contains("hidden") && planPreviewBox.dataset.pipeId === pipeSel.value) {
+                planPreviewBox.classList.add("hidden");
+                return;
+              }
+              const pipeId = pipeSel.value;
+              const coeff = r.severity === "Small" ? 0.015 : (r.severity === "Large" ? 0.035 : 0.025);
+              planBtn.disabled = true;
+              planBtn.textContent = "⏳ Calculating Plans...";
+              planPreviewBox.classList.remove("hidden");
+              planPreviewBox.dataset.pipeId = pipeId;
+              planPreviewBox.textContent = `Computing Do Nothing vs Nearest Valve vs AquaPilot Best Plan for Pipe ${pipeId}...`;
+
+              try {
+                const res = await apiFetch("/api/simulation/compare-plans", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ pipe_id: pipeId, leak_coeff: coeff, cost_per_kl_inr: 25.0 }),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || !Array.isArray(data.plans) || data.plans.length < 3) {
+                  throw new Error(data.detail || "Could not simulate active plans.");
+                }
+                const [dn, nv, bp] = data.plans;
+                planPreviewBox.textContent = "";
+
+                const hdr = document.createElement("div");
+                hdr.style.cssText = "display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;";
+                const hTitle = document.createElement("strong");
+                hTitle.textContent = `⚖️ Active Isolation Plans for Pipe ${pipeId} (Review & Approve to Create Incident)`;
+                const closeBtn = document.createElement("button");
+                closeBtn.type = "button";
+                closeBtn.className = "btn btn-outline btn-xs";
+                closeBtn.textContent = "✕ Close";
+                closeBtn.addEventListener("click", () => planPreviewBox.classList.add("hidden"));
+                hdr.appendChild(hTitle);
+                hdr.appendChild(closeBtn);
+                planPreviewBox.appendChild(hdr);
+
+                const grid = document.createElement("div");
+                grid.style.cssText = "display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:8px; margin-bottom:10px;";
+
+                let chosenPlan = bp;
+                const radioName = `rep_plan_${r.id}`;
+                const planCards = [];
+
+                [
+                  { label: "Do Nothing (Baseline)", plan: dn, selectable: false },
+                  { label: "Nearest Valve Shutoff", plan: nv, selectable: true, recommended: false },
+                  { label: "AquaPilot Best Plan", plan: bp, selectable: true, recommended: true },
+                ].forEach((item) => {
+                  const box = document.createElement("div");
+                  box.style.cssText = `background:#ffffff; border:2px solid ${item.recommended ? "#2563eb" : "#cbd5e1"}; border-radius:8px; padding:10px; font-size:12px; display:flex; flex-direction:column; gap:4px;`;
+                  const topRow = document.createElement("div");
+                  topRow.style.cssText = "display:flex; align-items:center; gap:6px; font-weight:700;";
+                  if (item.selectable) {
+                    const rad = document.createElement("input");
+                    rad.type = "radio";
+                    rad.name = radioName;
+                    rad.checked = !!item.recommended;
+                    rad.addEventListener("change", () => {
+                      if (rad.checked) {
+                        chosenPlan = item.plan;
+                        planCards.forEach((pc) => { pc.box.style.borderColor = pc.plan === chosenPlan ? "#2563eb" : "#cbd5e1"; });
+                      }
+                    });
+                    topRow.appendChild(rad);
+                    planCards.push({ box, plan: item.plan });
+                  }
+                  const lblSpan = document.createElement("span");
+                  lblSpan.textContent = item.label + (item.recommended ? " ⭐" : "");
+                  topRow.appendChild(lblSpan);
+                  box.appendChild(topRow);
+
+                  const addLine = (txt) => {
+                    const d = document.createElement("div");
+                    d.textContent = txt;
+                    box.appendChild(d);
+                  };
+                  const valvesList = Array.isArray(item.plan.valves_closed) ? item.plan.valves_closed : [];
+                  addLine(`Valves: ${valvesList.length ? valvesList.join(", ") : "None"}`);
+                  addLine(`Water Wasted: ~${Number(item.plan.water_wasted_lph || 0).toLocaleString()} L/hr`);
+                  addLine(`Hospitals: ${item.plan.hospital_safe_bool ? "SAFE (>=15m)" : "COMPROMISED"}`);
+                  addLine(`Homes Unsupplied: ${item.plan.homes_unsupplied ?? 0}`);
+                  addLine(`Est. Cost: ₹${Number(item.plan.estimated_cost_inr_hr || 0).toLocaleString()}/hr`);
+                  if (item.plan.why_explanation) addLine(item.plan.why_explanation);
+                  grid.appendChild(box);
+                });
+                planPreviewBox.appendChild(grid);
+
+                const approveBtn = document.createElement("button");
+                approveBtn.type = "button";
+                approveBtn.className = "btn btn-success btn-sm";
+                approveBtn.textContent = "✅ Approve Plan & Create Incident";
+                approveBtn.addEventListener("click", async () => {
+                  approveBtn.disabled = true;
+                  const valvesArr = Array.isArray(chosenPlan.valves_closed) ? chosenPlan.valves_closed : [];
+                  await runCardAction(`/api/reports/${r.id}/verify`, {
+                    pipe_id: pipeId,
+                    approve_plan: true,
+                    plan_type: chosenPlan.plan_type || "AquaPilot Best Plan",
+                    valves_closed: valvesArr,
+                    water_wasted_lps: Number(chosenPlan.water_wasted_lph || 0) / 3600.0,
+                    homes_unsupplied: Number(chosenPlan.homes_unsupplied || 0),
+                    min_pressure_m: Number(chosenPlan.min_pressure_m ?? 0.5),
+                    why_explanation: chosenPlan.why_explanation || "Approved from Citizen Report Active Plan review.",
+                  }, `Plan approved & incident created for ${r.id} (PLAN_APPROVED) — ready to assign Engineer!`);
+                  approveBtn.disabled = false;
+                });
+                planPreviewBox.appendChild(approveBtn);
+              } catch (err) {
+                planPreviewBox.textContent = err.message || "Active plan preview unavailable.";
+              } finally {
+                planBtn.disabled = false;
+                planBtn.textContent = "📋 View Active Plan";
+              }
+            });
+
             const verBtn = document.createElement("button");
             verBtn.type = "button";
-            verBtn.className = "btn btn-primary btn-sm";
+            verBtn.className = "btn btn-secondary btn-sm";
             verBtn.textContent = "Verify & create incident";
             verBtn.addEventListener("click", async () => {
               verBtn.disabled = true;
@@ -1044,7 +1173,9 @@
               verBtn.disabled = false;
             });
             actBar.appendChild(pipeSel);
+            actBar.appendChild(planBtn);
             actBar.appendChild(verBtn);
+            card.appendChild(planPreviewBox);
 
             if (openIncList.length > 0) {
               const incSel = document.createElement("select");
@@ -1081,6 +1212,42 @@
               dupBtn.addEventListener("click", () => runCardAction(`/api/reports/${r.id}/duplicate`, { original_report_id: dupSel.value }, `Marked ${r.id} duplicate of ${dupSel.value}.`));
               actBar.appendChild(dupSel);
               actBar.appendChild(dupBtn);
+            }
+          } else {
+            const incSt = String(r.linked_incident.status || "").toUpperCase();
+            if (incSt === "SUSPECTED") {
+              const incPlanBtn = document.createElement("button");
+              incPlanBtn.type = "button";
+              incPlanBtn.className = "btn btn-primary btn-sm";
+              incPlanBtn.textContent = "🔍 View Action Plan";
+              incPlanBtn.addEventListener("click", () => {
+                if (typeof window.viewIncidentActionPlan === "function") {
+                  window.viewIncidentActionPlan(r.linked_incident.id, r.linked_incident.suspected_pipe_id, 0.035);
+                }
+              });
+              const incApproveBtn = document.createElement("button");
+              incApproveBtn.type = "button";
+              incApproveBtn.className = "btn btn-success btn-sm";
+              incApproveBtn.textContent = "✅ Approve Valve Plan";
+              incApproveBtn.addEventListener("click", async () => {
+                if (typeof window.approveIncidentPlan === "function") {
+                  await window.approveIncidentPlan(r.linked_incident.id);
+                  await refreshOperatorReports();
+                }
+              });
+              actBar.appendChild(incPlanBtn);
+              actBar.appendChild(incApproveBtn);
+            } else if (incSt === "PLAN_APPROVED" || incSt === "DECLINED") {
+              const assignBtn = document.createElement("button");
+              assignBtn.type = "button";
+              assignBtn.className = "btn btn-primary btn-sm";
+              assignBtn.textContent = "👷 Assign Field Engineer";
+              assignBtn.addEventListener("click", () => {
+                if (typeof window.openAssignEngineerModal === "function") {
+                  window.openAssignEngineerModal(r.linked_incident.id);
+                }
+              });
+              actBar.appendChild(assignBtn);
             }
           }
 
@@ -1230,6 +1397,19 @@
         }
       };
       window.handleHubMessage._citizenReportsHooked = true;
+    }
+
+    // Sync Citizen Reports whenever Incidents Queue refreshes (e.g. after Engineer dispatch or Admin closure)
+    const origLoadInc = window.loadIncidentsQueue;
+    if (typeof origLoadInc === "function" && !origLoadInc._citizenReportsSynced) {
+      window.loadIncidentsQueue = async function (...args) {
+        const res = await origLoadInc.apply(this, args);
+        if (!opState._skipNextQueueSync) {
+          refreshOperatorReports();
+        }
+        return res;
+      };
+      window.loadIncidentsQueue._citizenReportsSynced = true;
     }
 
     refreshOperatorReports();
